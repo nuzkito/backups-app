@@ -12,6 +12,7 @@ use eframe::egui;
 use egui_kittest::Harness;
 
 use super::*;
+use crate::config::Backup;
 use crate::engine::{Progress, Report, Skipped};
 
 /// Screenshot scale. 1.0 is the fastest; 2.0 gives sharper images.
@@ -20,7 +21,14 @@ const PIXELS_PER_POINT: f32 = 1.0;
 struct Scene {
     name: &'static str,
     app: BackupsApp,
+    /// Change applied after the first frames, with the time of the frame. The screenshot shows
+    /// the fifth frame after the change, in the middle of the animations.
+    change: Option<fn(&mut BackupsApp, f64)>,
 }
+
+/// Time between two frames, in seconds. Shorter than the animations, so that the scene of an
+/// animation shows it in the middle.
+const STEP: f32 = 0.05;
 
 fn app(config: Config) -> BackupsApp {
     BackupsApp::with_config(config, false)
@@ -28,19 +36,38 @@ fn app(config: Config) -> BackupsApp {
 
 fn configured() -> Config {
     Config {
-        sources: vec![
-            PathBuf::from(r"C:\Users\Ana\Documents"),
-            PathBuf::from(r"C:\Users\Ana\Pictures"),
-            PathBuf::from(r"D:\Projects"),
+        selected: 0,
+        backups: vec![
+            Backup {
+                name: "documents".into(),
+                sources: vec![
+                    PathBuf::from(r"C:\Users\Ana\Documents"),
+                    PathBuf::from(r"C:\Users\Ana\Pictures"),
+                    PathBuf::from(r"D:\Projects"),
+                ],
+                destination: Some(PathBuf::from(r"E:\Backups")),
+                ignored: vec!["node_modules".into(), "vendor".into(), "*.tmp".into()],
+                last_backup: Some(LastBackup {
+                    name: "documents-2026-11-21-18-30-00.zip".into(),
+                    date: local_time(2026, 11, 21, 18, 30),
+                    size: 3_456_789_012,
+                }),
+            },
+            Backup {
+                name: "work".into(),
+                sources: vec![PathBuf::from(r"D:\Work")],
+                destination: Some(PathBuf::from(r"F:\Work backups")),
+                ..Backup::default()
+            },
         ],
-        destination: Some(PathBuf::from(r"E:\Backups")),
-        ignored: vec!["node_modules".into(), "vendor".into(), "*.tmp".into()],
-        last_backup: Some(LastBackup {
-            name: "backup-2026-11-21-18-30-00.zip".into(),
-            date: local_time(2026, 11, 21, 18, 30),
-            size: 3_456_789_012,
-        }),
     }
+}
+
+/// `configured()` with a new, empty backup selected.
+fn with_new_backup() -> Config {
+    let mut config = configured();
+    config.add();
+    config
 }
 
 /// Moment with this date and time in the time zone of the system, so that the screenshot shows
@@ -55,7 +82,7 @@ fn local_time(year: i16, month: i8, day: i8, hour: i8, minute: i8) -> jiff::Time
 
 fn report() -> Report {
     Report {
-        path: PathBuf::from(r"E:\Backups\backup-2026-11-22-10-15-00.zip"),
+        path: PathBuf::from(r"E:\Backups\documents-2026-11-22-10-15-00.zip"),
         started: local_time(2026, 11, 22, 10, 15),
         size: 3_512_000_000,
         files: 12_843,
@@ -69,10 +96,12 @@ fn scenes() -> Vec<Scene> {
         Scene {
             name: "01-empty",
             app: app(Config::default()),
+            change: None,
         },
         Scene {
             name: "02-configured",
             app: app(configured()),
+            change: None,
         },
         Scene {
             name: "03-preparing",
@@ -80,6 +109,7 @@ fn scenes() -> Vec<Scene> {
                 task: Some(Task::idle(None)),
                 ..app(configured())
             },
+            change: None,
         },
         Scene {
             name: "04-copying",
@@ -93,6 +123,7 @@ fn scenes() -> Vec<Scene> {
                 }))),
                 ..app(configured())
             },
+            change: None,
         },
         Scene {
             name: "05-done",
@@ -100,6 +131,7 @@ fn scenes() -> Vec<Scene> {
                 result: Some(Outcome::Done(report())),
                 ..app(configured())
             },
+            change: None,
         },
         Scene {
             name: "06-done-with-skipped",
@@ -115,6 +147,7 @@ fn scenes() -> Vec<Scene> {
                 })),
                 ..app(configured())
             },
+            change: None,
         },
         Scene {
             name: "06-done-with-long-names",
@@ -127,6 +160,7 @@ fn scenes() -> Vec<Scene> {
                 })),
                 ..app(configured())
             },
+            change: None,
         },
         Scene {
             name: "07-cancelled",
@@ -134,6 +168,7 @@ fn scenes() -> Vec<Scene> {
                 result: Some(Outcome::Cancelled),
                 ..app(configured())
             },
+            change: None,
         },
         Scene {
             name: "08-failed",
@@ -143,16 +178,19 @@ fn scenes() -> Vec<Scene> {
                 )),
                 ..app(configured())
             },
+            change: None,
         },
         Scene {
             name: "09-validation-error",
             app: BackupsApp {
                 error: Some("Choose a destination folder.".into()),
-                ..app(Config {
-                    destination: None,
-                    ..configured()
+                ..app({
+                    let mut config = configured();
+                    config.current_mut().destination = None;
+                    config
                 })
             },
+            change: None,
         },
         Scene {
             name: "10-invalid-config",
@@ -163,6 +201,54 @@ fn scenes() -> Vec<Scene> {
                 ),
                 ..app(Config::default())
             },
+            change: None,
+        },
+        Scene {
+            name: "11-new-backup",
+            app: app(with_new_backup()),
+            change: None,
+        },
+        Scene {
+            name: "12-invalid-name",
+            app: BackupsApp {
+                fields: sections::Fields {
+                    name_input: "docs/2026".into(),
+                    name_error: engine::check_name("docs/2026")
+                        .err()
+                        .map(|e| e.to_string()),
+                    ..sections::Fields::default()
+                },
+                ..app(configured())
+            },
+            change: None,
+        },
+        Scene {
+            name: "13-confirm-delete",
+            app: BackupsApp {
+                fields: sections::Fields {
+                    confirm_delete: true,
+                    ..sections::Fields::new(configured().current())
+                },
+                ..app(configured())
+            },
+            change: None,
+        },
+        Scene {
+            name: "14-switching-backup",
+            app: app(configured()),
+            change: Some(|app, now| app.select(1, now)),
+        },
+        Scene {
+            name: "15-many-backups",
+            app: app({
+                let mut config = configured();
+                for _ in 0..6 {
+                    config.add();
+                }
+                config.selected = 5;
+                config
+            }),
+            change: None,
         },
     ]
 }
@@ -186,6 +272,7 @@ fn screenshots() {
         let mut harness = Harness::builder()
             .with_size(egui::Vec2::from(WINDOW_SIZE))
             .with_pixels_per_point(PIXELS_PER_POINT)
+            .with_step_dt(STEP)
             .wgpu()
             .build_eframe(|cc| {
                 apply_theme(&cc.egui_ctx);
@@ -194,6 +281,11 @@ fn screenshots() {
         // The spinner requests repaints continuously, so run a fixed number of steps
         // (enough for egui to compute the sizes) instead of waiting for it to settle.
         harness.run_steps(3);
+        if let Some(change) = scene.change {
+            let now = harness.ctx.input(|i| i.time);
+            change(harness.state_mut(), now);
+            harness.run_steps(5);
+        }
         let image = harness.render().expect("cannot render the scene");
         let path = out_dir.join(format!("{}.png", scene.name));
         image.save(&path).unwrap();

@@ -65,7 +65,7 @@ impl BackupsApp {
             }
             return;
         }
-        if last_backup_bar(ui, self.config.last_backup.as_ref()) {
+        if last_backup_bar(ui, self.config.current().last_backup.as_ref()) {
             self.start(ui.ctx());
         }
     }

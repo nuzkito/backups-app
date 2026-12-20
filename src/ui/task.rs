@@ -23,6 +23,7 @@ impl Task {
     /// Starts the backup in a new thread. Requests a repaint of `ctx` for each message.
     pub fn spawn(
         ctx: &egui::Context,
+        name: String,
         sources: Vec<PathBuf>,
         dest: PathBuf,
         ignore: Ignore,
@@ -36,7 +37,7 @@ impl Task {
                 let _ = tx.send(message);
                 ctx.request_repaint();
             };
-            let outcome = engine::run(&sources, &dest, &ignore, &thread_cancel, |p| {
+            let outcome = engine::run(&name, &sources, &dest, &ignore, &thread_cancel, |p| {
                 send(Message::Progress(p));
             });
             send(Message::Finished(outcome));

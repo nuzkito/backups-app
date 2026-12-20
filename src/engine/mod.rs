@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, Result, bail};
 
 pub use ignore::Ignore;
-pub use validate::validate;
+pub use validate::{NAME_MAX, check_name, validate};
 
 #[derive(Debug, Clone)]
 pub struct Skipped {
@@ -73,8 +73,9 @@ pub enum Outcome {
     Failed(String),
 }
 
-fn backup_file_name(time: &jiff::ZonedDateTime) -> String {
-    format!("backup-{}.zip", time.strftime("%Y-%m-%d-%H-%M-%S"))
+/// `<name>-YYYY-MM-DD-HH-MM-SS.zip`. `name` must pass `check_name`.
+fn backup_file_name(name: &str, time: &jiff::ZonedDateTime) -> String {
+    format!("{name}-{}.zip", time.strftime("%Y-%m-%d-%H-%M-%S"))
 }
 
 /// `true` if `path` exists, also if it is a symbolic link (valid or broken).
@@ -136,13 +137,14 @@ fn describe(err: &anyhow::Error) -> String {
 
 /// Runs a full backup. Blocks until it finishes: call it from a thread.
 pub fn run(
+    name: &str,
     sources: &[PathBuf],
     dest: &Path,
     ignore: &Ignore,
     cancel: &AtomicBool,
     notify: impl FnMut(Progress),
 ) -> Outcome {
-    match run_inner(sources, dest, ignore, cancel, notify) {
+    match run_inner(name, sources, dest, ignore, cancel, notify) {
         Ok(r) => Outcome::Done(r),
         Err(e) if e.downcast_ref::<Cancelled>().is_some() => Outcome::Cancelled,
         Err(e) => Outcome::Failed(describe(&e)),
@@ -150,17 +152,19 @@ pub fn run(
 }
 
 fn run_inner(
+    name: &str,
     sources: &[PathBuf],
     dest: &Path,
     ignore: &Ignore,
     cancel: &AtomicBool,
     notify: impl FnMut(Progress),
 ) -> Result<Report> {
+    check_name(name)?;
     let (sources, dest) = validate(sources, dest)?;
     let scan = scan::scan(&sources, ignore);
 
     let started = jiff::ZonedDateTime::now();
-    let (final_path, tmp_path, file) = create_tmp(&dest, &backup_file_name(&started))?;
+    let (final_path, tmp_path, file) = create_tmp(&dest, &backup_file_name(name, &started))?;
 
     // From here on, `tmp_path` is a file created by this run: remove it if anything fails.
     let result = write_backup(
@@ -236,7 +240,14 @@ mod tests {
             .at(3, 4, 5, 0)
             .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .unwrap();
-        assert_eq!(backup_file_name(&time), "backup-2026-01-02-03-04-05.zip");
+        assert_eq!(
+            backup_file_name("backup", &time),
+            "backup-2026-01-02-03-04-05.zip"
+        );
+        assert_eq!(
+            backup_file_name("Work docs", &time),
+            "Work docs-2026-01-02-03-04-05.zip"
+        );
     }
 
     #[test]
@@ -251,7 +262,9 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let mut events = 0;
-        let out = run(&[s1, s2], &d, &Ignore::default(), &cancel, |_| events += 1);
+        let out = run("docs", &[s1, s2], &d, &Ignore::default(), &cancel, |_| {
+            events += 1
+        });
         let Outcome::Done(report) = out else {
             panic!("{out:?}")
         };
@@ -259,7 +272,8 @@ mod tests {
         let started = report
             .started
             .to_zoned_datetime(jiff::tz::TimeZone::system());
-        assert_eq!(name, backup_file_name(&started));
+        assert_eq!(name, backup_file_name("docs", &started));
+        assert!(name.starts_with("docs-"), "{name}");
         assert_eq!(report.files, 3);
         assert!(report.skipped.is_empty());
         assert!(report.long_names.is_empty());
@@ -311,6 +325,7 @@ mod tests {
         fs::write(s.join("corto.txt"), "corto").unwrap();
         let cancel = AtomicBool::new(false);
         let Outcome::Done(report) = run(
+            "backup",
             std::slice::from_ref(&s),
             &d,
             &Ignore::default(),
@@ -368,7 +383,7 @@ mod tests {
         fs::write(&foreign, "otro").unwrap();
         let cancel = AtomicBool::new(true);
         assert!(matches!(
-            run(&[s], &d, &Ignore::default(), &cancel, |_| {}),
+            run("backup", &[s], &d, &Ignore::default(), &cancel, |_| {}),
             Outcome::Cancelled
         ));
         assert_eq!(fs::read_to_string(&foreign).unwrap(), "otro");
@@ -383,8 +398,21 @@ mod tests {
         let cancel = AtomicBool::new(true);
         cancel.store(true, Ordering::Relaxed);
         assert!(matches!(
-            run(&[s], &d, &Ignore::default(), &cancel, |_| {}),
+            run("backup", &[s], &d, &Ignore::default(), &cancel, |_| {}),
             Outcome::Cancelled
+        ));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn invalid_name_fails() {
+        let s = tmp("n-src");
+        let d = tmp("n-dest");
+        fs::write(s.join("a.txt"), "x").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(
+            run(r"..\x", &[s], &d, &Ignore::default(), &cancel, |_| {}),
+            Outcome::Failed(_)
         ));
         assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
     }
@@ -394,7 +422,7 @@ mod tests {
         let d = tmp("i-dest");
         let cancel = AtomicBool::new(false);
         assert!(matches!(
-            run(&[], &d, &Ignore::default(), &cancel, |_| {}),
+            run("backup", &[], &d, &Ignore::default(), &cancel, |_| {}),
             Outcome::Failed(_)
         ));
     }

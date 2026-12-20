@@ -3,6 +3,23 @@
 Backups App is a portable folder backup tool for Windows. It saves your folders to a single ZIP
 file. This page tells you what is new in each version.
 
+## Unreleased
+
+### Keep different backups, each with its own folders and destination
+
+Click the **New backup** tab to add a backup with its own sources, exclusions and destination.
+For example, save your documents to an external drive and your work projects to a different
+folder. Each backup has a tab at the top of the window: click a tab to see that backup, and click
+**Back up now** to save it. When you change to a different backup, the green line moves to its tab
+and its settings slide in from the side of the window, so you always know which backup you see.
+
+Write a name for each backup in **Name**. Its ZIP files start with that name, such as
+`documents-2026-12-14-18-30-00.zip`, so you can see which backup made each file. Each backup also
+shows the date and size of its own last backup.
+
+Your current settings become the first backup, named `backup`. Its files keep the same names as
+before.
+
 ## 0.1.0 - 2026-11-23
 
 This is the first version of Backups App. You choose your folders once, and from then on one click

@@ -5,13 +5,16 @@ use eframe::egui::{
     Stroke, Vec2,
 };
 
+use super::animation;
 use super::theme::*;
 
 /// Numbered section: a step number, a title, a description and an optional counter on the
-/// right.
+/// right. If `animate_height` is `true` and the contents change height, the section changes
+/// height gradually.
 pub fn section<R>(
     ui: &mut egui::Ui,
     step: u8,
+    animate_height: bool,
     title: &str,
     subtitle: &str,
     count: Option<usize>,
@@ -53,13 +56,40 @@ pub fn section<R>(
                     );
                 });
             });
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = SPACE;
-                add_contents(ui)
-            })
-            .inner
+            let id = ui.scope_id().with(("section", step));
+            resizing(ui, id, animate_height, add_contents)
         })
         .inner
+}
+
+/// Contents of a section with an animated height. The contents are laid out in a child `Ui`
+/// that is clipped to the height of this frame.
+fn resizing<R>(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    animate: bool,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let width = ui.available_width();
+    let top = ui.cursor().min;
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id)
+            .max_rect(Rect::from_min_size(top, Vec2::new(width, f32::INFINITY)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    if let Some(height) = animation::shown_height(ui, id) {
+        child.set_clip_rect(
+            ui.clip_rect()
+                .intersect(Rect::from_min_size(top, Vec2::new(width, height))),
+        );
+    }
+    child.spacing_mut().item_spacing.y = SPACE;
+    let inner = add_contents(&mut child);
+    let natural = child.min_rect().height();
+    let height = animation::resize(ui, id, natural, width, animate);
+    ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    inner
 }
 
 /// Diameter of the step badge of a section.
@@ -272,6 +302,158 @@ pub fn progress_bar(ui: &mut egui::Ui, fraction: f32) {
         fill.set_width((rect.width() * fraction).max(rect.height()));
         p.rect_filled(fill, radius, ACCENT);
     }
+}
+
+/// Height of a tab of the tab bar.
+const TAB_HEIGHT: f32 = 38.0;
+/// Space on each side of the text of a tab.
+const TAB_PADDING: f32 = 14.0;
+/// Thickness of the line under the selected tab.
+const TAB_INDICATOR: f32 = 2.0;
+const NEW_TAB_TEXT: &str = "New backup";
+/// Size of the "+" of the "New backup" tab, and space between the "+" and the text.
+const NEW_TAB_ICON: f32 = 9.0;
+const NEW_TAB_GAP: f32 = 7.0;
+
+/// Tab of the tab bar of the backups. `tab_indicator` draws the line under the selected tab.
+/// The text color and the background on hover change gradually.
+pub fn tab(ui: &mut egui::Ui, text: &str, selected: bool, enabled: bool) -> egui::Response {
+    let id = ui.scope_id().with(("tab", text));
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(id, selected, animation::TAB as f32);
+    let family = if selected {
+        semibold()
+    } else {
+        egui::FontFamily::Proportional
+    };
+    // The width is the width of the semibold text, so that the tabs do not move when the
+    // selection changes.
+    let bold_width = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::new(14.0, semibold()), TEXT)
+        .size()
+        .x;
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        FontId::new(14.0, family),
+        Color32::PLACEHOLDER,
+    );
+    let (response, hover) = tab_frame(ui, id, bold_width, enabled, !selected);
+    let rest = if enabled { TEXT_WEAK } else { BORDER_STRONG };
+    let color = rest.lerp_to_gamma(TEXT, hover).lerp_to_gamma(ACCENT, t);
+    let pos = response.rect.center() - galley.size() / 2.0;
+    ui.painter().galley(pos, galley, color);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, enabled, selected, text));
+    response
+}
+
+/// Last tab of the tab bar, with a "+", to add a backup.
+pub fn new_tab(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    let id = ui.scope_id().with("new-tab");
+    let galley = new_tab_galley(ui);
+    let width = NEW_TAB_ICON + NEW_TAB_GAP + galley.size().x;
+    let (response, hover) = tab_frame(ui, id, width, enabled, true);
+    let rest = if enabled { TEXT_WEAK } else { BORDER_STRONG };
+    let color = rest.lerp_to_gamma(ACCENT, hover);
+    let left = response.rect.center().x - width / 2.0;
+    let c = Pos2::new(left + NEW_TAB_ICON / 2.0, response.rect.center().y);
+    let stroke = Stroke::new(1.6, color);
+    let h = NEW_TAB_ICON / 2.0;
+    let p = ui.painter();
+    p.line_segment([c - Vec2::new(h, 0.0), c + Vec2::new(h, 0.0)], stroke);
+    p.line_segment([c - Vec2::new(0.0, h), c + Vec2::new(0.0, h)], stroke);
+    let pos = Pos2::new(
+        left + NEW_TAB_ICON + NEW_TAB_GAP,
+        response.rect.center().y - galley.size().y / 2.0,
+    );
+    p.galley(pos, galley, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, NEW_TAB_TEXT));
+    response
+}
+
+fn new_tab_galley(ui: &egui::Ui) -> std::sync::Arc<egui::Galley> {
+    ui.painter().layout_no_wrap(
+        NEW_TAB_TEXT.to_owned(),
+        FontId::proportional(14.0),
+        Color32::PLACEHOLDER,
+    )
+}
+
+/// Width of the "New backup" tab.
+pub fn new_tab_width(ui: &egui::Ui) -> f32 {
+    NEW_TAB_ICON + NEW_TAB_GAP + new_tab_galley(ui).size().x + 2.0 * TAB_PADDING
+}
+
+/// Space of a tab with `content_width` and its background on hover, which fades in. Returns
+/// the response and the hover state, from 0.0 to 1.0.
+fn tab_frame(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    content_width: f32,
+    enabled: bool,
+    clickable: bool,
+) -> (egui::Response, f32) {
+    let sense = if enabled && clickable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let size = Vec2::new(content_width + 2.0 * TAB_PADDING, TAB_HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let hover = ui.ctx().animate_bool_with_time(
+        id.with("hover"),
+        enabled && clickable && response.hovered(),
+        animation::HOVER,
+    );
+    if hover > 0.0 {
+        let background = Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.right(), rect.bottom() - TAB_INDICATOR),
+        );
+        let top = CornerRadius {
+            nw: RADIUS,
+            ne: RADIUS,
+            sw: 0,
+            se: 0,
+        };
+        ui.painter()
+            .rect_filled(background, top, CONTROL.gamma_multiply(hover));
+    }
+    let response = if enabled && clickable {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    (response, hover)
+}
+
+/// Gradient from the window background to transparent on the `side` edge of `rect`, to show
+/// that its contents continue after that edge. The bottom line of `rect` stays visible.
+pub fn fade_edge(ui: &egui::Ui, rect: Rect, side: egui::Align) {
+    const WIDTH: f32 = 40.0;
+    let (edge, inner) = match side {
+        egui::Align::Max => (rect.right(), rect.right() - WIDTH),
+        _ => (rect.left(), rect.left() + WIDTH),
+    };
+    let (top, bottom) = (rect.top(), rect.bottom() - 1.0);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(Pos2::new(edge, top), BG);
+    mesh.colored_vertex(Pos2::new(edge, bottom), BG);
+    mesh.colored_vertex(Pos2::new(inner, top), Color32::TRANSPARENT);
+    mesh.colored_vertex(Pos2::new(inner, bottom), Color32::TRANSPARENT);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    ui.painter().add(Shape::mesh(mesh));
+}
+
+/// Green line under the selected tab. `tab` is the space of the tab.
+pub fn tab_indicator(tab: Rect) -> Shape {
+    let line = Rect::from_min_max(
+        Pos2::new(tab.left(), tab.bottom() - TAB_INDICATOR),
+        tab.right_bottom(),
+    );
+    Shape::rect_filled(line, CornerRadius::same(1), ACCENT)
 }
 
 /// Exclusion pattern chip, with a "×" to remove it. Returns `true` if the "×" is clicked.
