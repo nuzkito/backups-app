@@ -23,6 +23,30 @@ fn can_write(dir: &Path) -> bool {
     false
 }
 
+/// Maximum length of a backup name, in characters.
+pub const NAME_MAX: usize = 60;
+
+/// Checks that `name` can be the start of a file name on Windows. The name is part of the path
+/// of the ZIP, so a separator such as `\` or `/` would write the file in a different folder.
+pub fn check_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        bail!("Write a name for the backup.");
+    }
+    if name.trim() != name {
+        bail!("The name cannot start or end with a space.");
+    }
+    if name.chars().count() > NAME_MAX {
+        bail!("The name is too long. Use {NAME_MAX} characters or fewer.");
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    {
+        bail!("The name cannot contain these characters: < > : \" / \\ | ? *");
+    }
+    Ok(())
+}
+
 /// Checks the configuration. Returns the canonicalized source and destination paths.
 pub fn validate(sources: &[PathBuf], dest: &Path) -> Result<(Vec<PathBuf>, PathBuf)> {
     if sources.is_empty() {
@@ -73,6 +97,23 @@ mod tests {
     use std::fs;
 
     use crate::test_dir as tmp;
+
+    #[test]
+    fn names() {
+        assert!(check_name("backup").is_ok());
+        assert!(check_name("Work docs (2026)").is_ok());
+        assert!(check_name("café.v2").is_ok());
+        assert!(check_name("").is_err());
+        assert!(check_name("   ").is_err());
+        assert!(check_name(" a").is_err());
+        assert!(check_name("a ").is_err());
+        assert!(check_name("..\\x").is_err());
+        assert!(check_name("a/b").is_err());
+        assert!(check_name("a:b").is_err());
+        assert!(check_name("a\tb").is_err());
+        assert!(check_name(&"x".repeat(NAME_MAX)).is_ok());
+        assert!(check_name(&"x".repeat(NAME_MAX + 1)).is_err());
+    }
 
     #[test]
     fn no_sources() {
