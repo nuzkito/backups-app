@@ -12,7 +12,7 @@ use eframe::egui;
 use egui_kittest::Harness;
 
 use super::*;
-use crate::engine::{Progress, Report, Skipped};
+use crate::engine::{LowSpace, Progress, Report, Skipped};
 
 /// Screenshot scale. 1.0 is the fastest; 2.0 gives sharper images.
 const PIXELS_PER_POINT: f32 = 1.0;
@@ -78,6 +78,16 @@ fn scenes() -> Vec<Scene> {
             name: "03-preparing",
             app: BackupsApp {
                 task: Some(Task::idle(None)),
+                ..app(configured())
+            },
+        },
+        Scene {
+            name: "03-low-space",
+            app: BackupsApp {
+                task: Some(Task::waiting(LowSpace {
+                    needed_bytes: 3_512_000_000,
+                    free_bytes: 2_147_000_000,
+                })),
                 ..app(configured())
             },
         },

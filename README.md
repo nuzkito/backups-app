@@ -26,6 +26,8 @@ Examples: `node_modules`, `*.tmp`, `~$*` (Office lock files), `Thumbs.db`.
 ### Good to know
 
 - The ZIP is written to a temporary `.zip.tmp` file and renamed only when the backup is complete.
+- If the files are larger than the free space at the destination, the application asks you before it
+  starts to copy.
 - If the application cannot read a file (for example, a locked file), it skips the file and shows
   it in a list at the end.
 - Windows Explorer cannot open a ZIP that contains a path of 260 characters or more. Use 7-Zip to open that ZIP.

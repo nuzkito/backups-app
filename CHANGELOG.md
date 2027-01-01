@@ -3,6 +3,15 @@
 Backups App is a portable folder backup tool for Windows. It saves your folders to a single ZIP
 file. This page tells you what is new in each version.
 
+## Unreleased
+
+### Know before the copy starts if your backup may not fit
+
+If your files use more space than the destination has free, Backups App tells you both sizes before
+it copies anything. Click **Back up anyway** to continue, because the ZIP is compressed and can
+still fit. Or click **Cancel**, free some space and back up again. You do not have to wait for a
+long copy to find that the disk is full.
+
 ## 0.1.0 - 2026-11-23
 
 This is the first version of Backups App. You choose your folders once, and from then on one click

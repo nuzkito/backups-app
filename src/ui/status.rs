@@ -7,7 +7,7 @@ use eframe::egui::{self, RichText};
 use super::theme::{self, Tone};
 use super::{BackupsApp, format, widgets};
 use crate::config::LastBackup;
-use crate::engine::{Outcome, Progress, Report};
+use crate::engine::{LowSpace, Outcome, Progress, Report};
 
 /// Width of the primary and secondary buttons of the action bar.
 const BUTTON_WIDTH: f32 = 160.0;
@@ -35,6 +35,9 @@ impl BackupsApp {
         if let Some(e) = &self.error {
             widgets::banner(ui, Tone::Error, e, |_| {});
         }
+        if let Some(question) = self.task.as_ref().and_then(|t| t.question.as_ref()) {
+            low_space_banner(ui, question.low_space);
+        }
         match &self.result {
             Some(Outcome::Done(report)) => {
                 if done_banner(ui, report)
@@ -59,7 +62,13 @@ impl BackupsApp {
 
     /// Bottom bar: progress or last backup on the left, and the primary button on the right.
     pub(super) fn action_bar(&mut self, ui: &mut egui::Ui) {
-        if let Some(task) = &self.task {
+        if let Some(task) = &mut self.task {
+            if task.question.is_some() {
+                if let Some(proceed) = question_bar(ui) {
+                    task.answer(proceed);
+                }
+                return;
+            }
             if progress_bar(ui, task.progress.as_ref()) {
                 task.cancel();
             }
@@ -69,6 +78,51 @@ impl BackupsApp {
             self.start(ui.ctx());
         }
     }
+}
+
+fn low_space_banner(ui: &mut egui::Ui, low: LowSpace) {
+    widgets::banner(ui, Tone::Warn, "The backup may not fit", |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "Your files use {}, but the destination has only {} free.",
+                    format::size(low.needed_bytes),
+                    format::size(low.free_bytes)
+                ))
+                .color(theme::TEXT),
+            )
+            .wrap(),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "The ZIP is compressed, so it can be smaller than your files. If the disk \
+                     becomes full, the backup stops and the incomplete file is removed.",
+                )
+                .size(12.5)
+                .color(theme::TEXT_WEAK),
+            )
+            .wrap(),
+        );
+    });
+}
+
+/// Buttons to answer the low space warning. Returns `true` to continue and `false` to cancel.
+fn question_bar(ui: &mut egui::Ui) -> Option<bool> {
+    egui::Sides::new()
+        .show(
+            ui,
+            |_| {},
+            |ui| {
+                if widgets::primary_button(ui, "Back up anyway", BUTTON_WIDTH).clicked() {
+                    return Some(true);
+                }
+                widgets::secondary_button(ui, "Cancel", CANCEL_WIDTH)
+                    .clicked()
+                    .then_some(false)
+            },
+        )
+        .1
 }
 
 /// "Backup complete" banner. Returns `true` if the user asks to open the destination folder.
