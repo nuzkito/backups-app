@@ -8,6 +8,8 @@ mod screenshots;
 mod sections;
 mod status;
 mod task;
+#[cfg(test)]
+mod tests;
 mod theme;
 mod widgets;
 
@@ -58,7 +60,7 @@ impl BackupsApp {
 
     fn with_config(config: Config, persist: bool) -> Self {
         Self {
-            fields: sections::Fields::new(config.current()),
+            fields: sections::Fields::new(&config, 0),
             tab_highlight: None,
             tab_slide: None,
             show_selected_tab: true,
@@ -94,6 +96,7 @@ impl BackupsApp {
         let had_several = self.config.backups.len() > 1;
         let outgoing = self.config.current().clone();
         let outgoing_fields = std::mem::take(&mut self.fields);
+        let view = outgoing_fields.view + 1;
         change(&mut self.config);
         let direction = if self.config.selected < previous {
             -1.0
@@ -107,7 +110,7 @@ impl BackupsApp {
             started: now,
             direction,
         });
-        self.fields = sections::Fields::new(self.config.current());
+        self.fields = sections::Fields::new(&self.config, view);
         self.show_selected_tab = true;
         self.tab_slide = self
             .tab_highlight
@@ -134,6 +137,7 @@ impl BackupsApp {
         }
         self.error = None;
         self.result = None;
+        self.fields.confirm_delete = false;
         self.task = Some(Task::spawn(
             ctx,
             backup.name.clone(),
@@ -172,8 +176,7 @@ fn last_backup(report: &Report) -> LastBackup {
 impl eframe::App for BackupsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
-        let busy = self.task.is_some();
-        if busy {
+        if self.task.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
 
@@ -194,6 +197,8 @@ impl eframe::App for BackupsApp {
                 self.action_bar(ui);
             });
 
+        // After the action bar, which can start a backup: from then on, the backups cannot change.
+        let busy = self.task.is_some();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG))
             .show(ui, |ui| {

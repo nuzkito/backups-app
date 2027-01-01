@@ -238,7 +238,7 @@ fn scenes() -> Vec<Scene> {
             app: BackupsApp {
                 fields: sections::Fields {
                     confirm_delete: true,
-                    ..sections::Fields::new(configured().current())
+                    ..sections::Fields::new(&configured(), 0)
                 },
                 ..app(configured())
             },

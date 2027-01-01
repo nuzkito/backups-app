@@ -34,7 +34,8 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     /// Index in `backups` of the backup that the window shows.
     pub selected: usize,
-    /// Never empty. The names are different from each other (case is ignored).
+    /// Never empty. The window does not accept a name that another backup has (case is ignored),
+    /// but a file edited by hand can have repeated names.
     pub backups: Vec<Backup>,
 }
 
@@ -165,6 +166,14 @@ impl Config {
             .any(|(i, b)| Some(i) != except && same_name(&b.name, name))
     }
 
+    /// Names of the backups that are not selected.
+    pub fn other_names(&self) -> Vec<String> {
+        (self.backups.iter().enumerate())
+            .filter(|(i, _)| *i != self.selected)
+            .map(|(_, b)| b.name.clone())
+            .collect()
+    }
+
     /// Adds an empty backup with a free name ("backup-2", "backup-3"...) and selects it.
     pub fn add(&mut self) {
         let name = (2..)
@@ -284,6 +293,31 @@ mod tests {
         assert_eq!(b.destination, Some(PathBuf::from(r"E:\Backups")));
         assert_eq!(b.ignored, ["*.tmp"]);
         assert_eq!(b.last_backup.as_ref().unwrap().size, 7);
+    }
+
+    #[test]
+    fn old_file_is_saved_in_the_new_format() {
+        let d = crate::test_dir("config-migrate");
+        let path = d.join("config.toml");
+        std::fs::write(
+            &path,
+            "sources = ['C:\\Docs']\ndestination = 'E:\\Backups'\nignored = [\"*.tmp\"]\n",
+        )
+        .unwrap();
+        let mut c = Config::load_from(&path).unwrap();
+        c.add();
+        c.save_to(&path).unwrap();
+        let back = Config::load_from(&path).unwrap();
+        assert_eq!(back.selected, 1);
+        assert_eq!(back.backups.len(), 2);
+        assert_eq!(back.backups[0].name, DEFAULT_NAME);
+        assert_eq!(back.backups[0].sources, [PathBuf::from(r"C:\Docs")]);
+        assert_eq!(
+            back.backups[0].destination,
+            Some(PathBuf::from(r"E:\Backups"))
+        );
+        assert_eq!(back.backups[0].ignored, ["*.tmp"]);
+        assert!(back.backups[1].sources.is_empty());
     }
 
     #[test]

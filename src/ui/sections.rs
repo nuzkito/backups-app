@@ -47,10 +47,12 @@ impl BackupsApp {
                         let mut selected_rect = None;
                         for (i, b) in self.config.backups.iter().enumerate() {
                             let selected = i == self.config.selected;
-                            let response = widgets::tab(ui, &b.name, selected, !busy);
+                            let response = widgets::tab(ui, i, &b.name, selected, !busy);
                             if selected {
                                 if self.show_selected_tab {
-                                    response.scroll_to_me(None);
+                                    // With space for the fade, so that it does not cover the tab.
+                                    let margin = egui::vec2(widgets::FADE_WIDTH, 0.0);
+                                    ui.scroll_to_rect(response.rect.expand2(margin), None);
                                 }
                                 selected_rect = Some(response.rect.translate(-origin));
                             } else if response.clicked() {
@@ -139,7 +141,8 @@ impl BackupsApp {
                 egui::emath::easing::cubic_in_out,
             );
             let x = -switch.direction * t * distance;
-            outgoing_height = layer(ui, "outgoing", top + egui::vec2(x, 0.0), width, |ui| {
+            let view = switch.fields.view;
+            outgoing_height = layer(ui, view, top + egui::vec2(x, 0.0), width, |ui| {
                 Sections {
                     backup: &mut switch.backup,
                     fields: &mut switch.fields,
@@ -160,14 +163,11 @@ impl BackupsApp {
             }
         }
 
-        let selected = self.config.selected;
-        let other_names: Vec<String> = (self.config.backups.iter().enumerate())
-            .filter(|(i, _)| *i != selected)
-            .map(|(_, b)| b.name.clone())
-            .collect();
+        let other_names = self.config.other_names();
         let can_delete = self.config.backups.len() > 1;
         let x = progress.map_or(0.0, |(t, direction)| direction * (1.0 - t) * distance);
-        let (height, actions) = layer(ui, "sections", top + egui::vec2(x, 0.0), width, |ui| {
+        let view = self.fields.view;
+        let (height, actions) = layer(ui, view, top + egui::vec2(x, 0.0), width, |ui| {
             Sections {
                 backup: self.config.current_mut(),
                 fields: &mut self.fields,
@@ -195,17 +195,17 @@ impl BackupsApp {
 }
 
 /// Lays out `add_contents` from `pos`, with `width`, in a child `Ui` that does not take space in
-/// `ui`. Returns the height of the contents.
+/// `ui`. `view` identifies the contents (see `Fields::view`). Returns the height of the contents.
 fn layer<R>(
     ui: &mut egui::Ui,
-    id_salt: &str,
+    view: u64,
     pos: egui::Pos2,
     width: f32,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> (f32, R) {
     let mut child = ui.new_child(
         egui::UiBuilder::new()
-            .id_salt(id_salt)
+            .id_salt(("sections", view))
             .max_rect(egui::Rect::from_min_size(
                 pos,
                 egui::vec2(width, f32::INFINITY),
@@ -227,14 +227,34 @@ pub struct Fields {
     /// The user clicked "Delete" and must confirm.
     pub confirm_delete: bool,
     pub ignore_input: String,
+    /// Different each time that the window shows a backup. The egui state of the sections (undo
+    /// history, scroll position, heights) depends on it, so that "Undo" in the name field does
+    /// not bring the name of the previous backup.
+    pub view: u64,
 }
 
 impl Fields {
-    pub fn new(backup: &Backup) -> Self {
+    /// Fields for the selected backup. Its name can be wrong if the user edited `config.toml`.
+    pub fn new(config: &Config, view: u64) -> Self {
+        let name = &config.current().name;
         Self {
-            name_input: backup.name.clone(),
+            name_input: name.clone(),
+            name_error: name_error(name, &config.other_names()),
+            view,
             ..Self::default()
         }
+    }
+}
+
+/// Why a backup cannot have this name. Case is ignored in the comparison with the other names,
+/// because Windows ignores it in file names.
+fn name_error(name: &str, other_names: &[String]) -> Option<String> {
+    match engine::check_name(name) {
+        Err(e) => Some(e.to_string()),
+        Ok(()) if other_names.iter().any(|n| same_name(n, name)) => {
+            Some("Another backup has this name. Use a different name.".to_owned())
+        }
+        Ok(()) => None,
     }
 }
 
@@ -299,19 +319,23 @@ impl Sections<'_> {
                 let row = egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT);
                 let layout = egui::Layout::right_to_left(egui::Align::Center);
                 ui.allocate_ui_with_layout(row, layout, |ui| {
-                    if ui
-                        .add_enabled(
-                            deletable && !self.fields.confirm_delete,
-                            egui::Button::new("Delete").min_size(egui::Vec2::new(80.0, 0.0)),
-                        )
-                        .on_disabled_hover_text("You cannot delete the only backup.")
-                        .clicked()
-                    {
+                    let mut delete = ui.add_enabled(
+                        deletable && !self.fields.confirm_delete,
+                        egui::Button::new("Delete").min_size(egui::Vec2::new(80.0, 0.0)),
+                    );
+                    if !self.can_delete {
+                        delete =
+                            delete.on_disabled_hover_text("You cannot delete the only backup.");
+                    }
+                    if delete.clicked() {
                         self.fields.confirm_delete = true;
                     }
                     let edit = ui.add_enabled(
                         !busy,
                         egui::TextEdit::singleline(&mut self.fields.name_input)
+                            // The automatic id changes when the previous backup is out of the
+                            // window, and the field would lose the focus.
+                            .id_salt("name")
                             .char_limit(engine::NAME_MAX + 2)
                             .desired_width(ui.available_width())
                             .min_size(egui::Vec2::new(0.0, theme::CONTROL_HEIGHT))
@@ -362,18 +386,10 @@ impl Sections<'_> {
     }
 
     /// Applies the text of the name field to the backup if it is a valid name. Spaces at the
-    /// start and the end are ignored, so that the user can type a name with spaces. Case is
-    /// ignored in the comparison with the other names, because Windows ignores it in file
-    /// names.
+    /// start and the end are ignored, so that the user can type a name with spaces.
     fn rename(&mut self, actions: &mut Actions) {
         let name = self.fields.name_input.trim();
-        self.fields.name_error = match engine::check_name(name) {
-            Err(e) => Some(e.to_string()),
-            Ok(()) if self.other_names.iter().any(|n| same_name(n, name)) => {
-                Some("Another backup has this name. Use a different name.".to_owned())
-            }
-            Ok(()) => None,
-        };
+        self.fields.name_error = name_error(name, self.other_names);
         if self.fields.name_error.is_none() && self.backup.name != name {
             self.backup.name = name.to_owned();
             actions.changed = true;
@@ -482,6 +498,7 @@ impl Sections<'_> {
                     let edit = ui.add_enabled(
                         !busy,
                         egui::TextEdit::singleline(&mut self.fields.ignore_input)
+                            .id_salt("pattern")
                             .desired_width(
                                 ui.available_width() - button_width - ui.spacing().item_spacing.x,
                             )

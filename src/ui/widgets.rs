@@ -316,9 +316,16 @@ const NEW_TAB_ICON: f32 = 9.0;
 const NEW_TAB_GAP: f32 = 7.0;
 
 /// Tab of the tab bar of the backups. `tab_indicator` draws the line under the selected tab.
-/// The text color and the background on hover change gradually.
-pub fn tab(ui: &mut egui::Ui, text: &str, selected: bool, enabled: bool) -> egui::Response {
-    let id = ui.scope_id().with(("tab", text));
+/// The text color and the background on hover change gradually. `index` makes the tab different
+/// from another one with the same text, which is possible if the user edited `config.toml`.
+pub fn tab(
+    ui: &mut egui::Ui,
+    index: usize,
+    text: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let id = ui.scope_id().with(("tab", index, text));
     let t = ui
         .ctx()
         .animate_bool_with_time(id, selected, animation::TAB as f32);
@@ -428,13 +435,15 @@ fn tab_frame(
     (response, hover)
 }
 
+/// Width of the gradient of `fade_edge`.
+pub const FADE_WIDTH: f32 = 40.0;
+
 /// Gradient from the window background to transparent on the `side` edge of `rect`, to show
 /// that its contents continue after that edge. The bottom line of `rect` stays visible.
 pub fn fade_edge(ui: &egui::Ui, rect: Rect, side: egui::Align) {
-    const WIDTH: f32 = 40.0;
     let (edge, inner) = match side {
-        egui::Align::Max => (rect.right(), rect.right() - WIDTH),
-        _ => (rect.left(), rect.left() + WIDTH),
+        egui::Align::Max => (rect.right(), rect.right() - FADE_WIDTH),
+        _ => (rect.left(), rect.left() + FADE_WIDTH),
     };
     let (top, bottom) = (rect.top(), rect.bottom() - 1.0);
     let mut mesh = egui::Mesh::default();
