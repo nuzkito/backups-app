@@ -17,6 +17,8 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "x11",
     "wayland",
 ] }
+# Free space of a disk. The standard library does not give it.
+fs4 = "1.1.1"
 jiff = { version = "1.0.2", features = ["serde"] }
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }

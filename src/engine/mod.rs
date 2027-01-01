@@ -55,6 +55,14 @@ impl Progress {
     }
 }
 
+/// The files to copy are larger than the free space at the destination. The backup can still fit,
+/// because the ZIP is compressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LowSpace {
+    pub needed_bytes: u64,
+    pub free_bytes: u64,
+}
+
 #[derive(Debug)]
 pub struct Cancelled;
 
@@ -134,15 +142,25 @@ fn describe(err: &anyhow::Error) -> String {
     }
 }
 
+/// Free bytes for the current user on the disk of `dir`. `None` if the system does not give them
+/// (for example, on some network drives).
+fn free_space(dir: &Path) -> Option<u64> {
+    fs4::available_space(dir).ok()
+}
+
 /// Runs a full backup. Blocks until it finishes: call it from a thread.
+///
+/// If the backup may not fit at the destination, calls `confirm` before it creates any file. The
+/// backup continues only if `confirm` returns `true`.
 pub fn run(
     sources: &[PathBuf],
     dest: &Path,
     ignore: &Ignore,
     cancel: &AtomicBool,
     notify: impl FnMut(Progress),
+    confirm: impl FnOnce(LowSpace) -> bool,
 ) -> Outcome {
-    match run_inner(sources, dest, ignore, cancel, notify) {
+    match run_inner(sources, dest, ignore, cancel, notify, confirm, free_space) {
         Ok(r) => Outcome::Done(r),
         Err(e) if e.downcast_ref::<Cancelled>().is_some() => Outcome::Cancelled,
         Err(e) => Outcome::Failed(describe(&e)),
@@ -155,9 +173,21 @@ fn run_inner(
     ignore: &Ignore,
     cancel: &AtomicBool,
     notify: impl FnMut(Progress),
+    confirm: impl FnOnce(LowSpace) -> bool,
+    free_space: impl FnOnce(&Path) -> Option<u64>,
 ) -> Result<Report> {
     let (sources, dest) = validate(sources, dest)?;
     let scan = scan::scan(&sources, ignore);
+
+    if let Some(free_bytes) = free_space(&dest)
+        && scan.total_bytes > free_bytes
+        && !confirm(LowSpace {
+            needed_bytes: scan.total_bytes,
+            free_bytes,
+        })
+    {
+        return Err(Cancelled.into());
+    }
 
     let started = jiff::ZonedDateTime::now();
     let (final_path, tmp_path, file) = create_tmp(&dest, &backup_file_name(&started))?;
@@ -215,6 +245,83 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use crate::test_dir as tmp;
+
+    /// Runs a backup that continues if the free space is low.
+    fn run(
+        sources: &[PathBuf],
+        dest: &Path,
+        ignore: &Ignore,
+        cancel: &AtomicBool,
+        notify: impl FnMut(Progress),
+    ) -> Outcome {
+        super::run(sources, dest, ignore, cancel, notify, |_| true)
+    }
+
+    /// Backs up 10 bytes with `free` bytes at the destination and `answer` to the question.
+    /// Returns the result, the question (if any) and the number of files at the destination.
+    fn run_with_free_space(
+        name: &str,
+        free: Option<u64>,
+        answer: bool,
+    ) -> (Result<Report>, Option<LowSpace>, usize) {
+        let s = tmp(&format!("{name}-src"));
+        let d = tmp(&format!("{name}-dest"));
+        fs::write(s.join("a.txt"), "0123456789").unwrap();
+        let mut question = None;
+        let result = run_inner(
+            &[s],
+            &d,
+            &Ignore::default(),
+            &AtomicBool::new(false),
+            |_| {},
+            |low| {
+                assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+                question = Some(low);
+                answer
+            },
+            |_| free,
+        );
+        (result, question, fs::read_dir(&d).unwrap().count())
+    }
+
+    #[test]
+    fn low_space_asks_and_continues() {
+        let (result, question, files) = run_with_free_space("space-yes", Some(9), true);
+        assert_eq!(result.unwrap().files, 1);
+        assert_eq!(
+            question,
+            Some(LowSpace {
+                needed_bytes: 10,
+                free_bytes: 9
+            })
+        );
+        assert_eq!(files, 1);
+    }
+
+    #[test]
+    fn low_space_asks_and_cancels() {
+        let (result, question, files) = run_with_free_space("space-no", Some(9), false);
+        assert!(result.unwrap_err().is::<Cancelled>());
+        assert!(question.is_some());
+        assert_eq!(files, 0);
+    }
+
+    #[test]
+    fn enough_or_unknown_space_does_not_ask() {
+        for (name, free) in [("space-enough", Some(10)), ("space-unknown", None)] {
+            let (result, question, files) = run_with_free_space(name, free, false);
+            assert!(result.is_ok());
+            assert_eq!(question, None);
+            assert_eq!(files, 1);
+        }
+    }
+
+    #[test]
+    fn free_space_of_a_folder() {
+        let d = tmp("space-read");
+        assert!(free_space(&d).is_some());
+        assert_eq!(free_space(&d.join("missing")), None);
+    }
 
     #[test]
     fn progress_fraction() {
