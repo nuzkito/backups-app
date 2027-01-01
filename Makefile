@@ -48,7 +48,7 @@ test: up ## Run the tests on Linux (the engine does not depend on Windows)
 screenshots: up ## Generate UI screenshots in screenshots/ (filter with S=name1,name2)
 	$(EXEC) env SCREENSHOTS=$(S) cargo test --target x86_64-unknown-linux-gnu --bin $(APP) -- --ignored --exact ui::screenshots::screenshots --nocapture
 
-icon: up ## Generate assets/icon.ico, icon.png and icon.svg from the logo (theme::logo)
+icon: up ## Generate assets/icon.ico, icon.png and icon.svg from the logo (logo::paint)
 	$(EXEC) cargo test --target x86_64-unknown-linux-gnu --bin $(APP) -- --ignored --exact ui::icon::icon --nocapture
 
 clippy: up ## Run the clippy linter

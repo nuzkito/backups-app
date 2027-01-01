@@ -16,13 +16,12 @@ use super::logo;
 
 /// Sizes in pixels of the images in the `.ico` file: the sizes that Windows uses for the
 /// window, the taskbar, the Start menu, Explorer and the shortcuts, at the usual scales.
-const SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+const ICO_SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
 
-/// Renders the logo as a square image with a transparent background.
-fn render(size: u32) -> RgbaImage {
+fn render_logo(size_px: u32) -> RgbaImage {
     let mut harness = Harness::builder()
         .with_size(egui::Vec2::splat(logo::SIZE))
-        .with_pixels_per_point(size as f32 / logo::SIZE)
+        .with_pixels_per_point(size_px as f32 / logo::SIZE)
         .wgpu()
         // The harness puts the UI in a panel: without a fill, it does not paint a background.
         .with_context_setup(|ctx| {
@@ -37,12 +36,16 @@ fn render(size: u32) -> RgbaImage {
         });
     harness.run_steps(2);
     let image = harness.render().expect("cannot render the logo");
-    assert_eq!(image.dimensions(), (size, size), "unexpected icon size");
+    assert_eq!(
+        image.dimensions(),
+        (size_px, size_px),
+        "unexpected icon size"
+    );
     image
 }
 
-/// Paints the logo and returns the shapes, in points, with the logo at the origin.
-fn shapes() -> Vec<Shape> {
+/// In points, with the logo at the origin.
+fn logo_shapes() -> Vec<Shape> {
     let ctx = egui::Context::default();
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -70,88 +73,94 @@ fn shapes() -> Vec<Shape> {
         .collect()
 }
 
-/// Writes the logo as an SVG image, with the same shapes that egui paints.
-fn svg() -> String {
+fn logo_svg() -> String {
     let mut body = String::new();
-    for shape in shapes() {
+    for shape in logo_shapes() {
         write_shape(&mut body, shape);
     }
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{s}\" height=\"{s}\" \
          viewBox=\"0 0 {s} {s}\">\n{body}</svg>\n",
-        s = n(logo::SIZE)
+        s = decimal(logo::SIZE)
     )
 }
 
-fn write_shape(out: &mut String, shape: Shape) {
+fn write_shape(svg: &mut String, shape: Shape) {
     match shape {
         Shape::Noop => {}
-        Shape::Vec(shapes) => shapes.into_iter().for_each(|s| write_shape(out, s)),
-        Shape::Rect(r) => {
-            // The SVG stroke is on the middle of the outline: move the outline to put the
-            // stroke on the side that egui uses.
-            let offset = match r.stroke_kind {
-                StrokeKind::Inside => -r.stroke.width / 2.0,
-                StrokeKind::Middle => 0.0,
-                StrokeKind::Outside => r.stroke.width / 2.0,
-            };
-            let paint = |out: &mut String, rect: egui::Rect, radius: f32, attrs: String| {
-                let _ = writeln!(
-                    out,
-                    "  <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" {attrs}/>",
-                    n(rect.min.x),
-                    n(rect.min.y),
-                    n(rect.width()),
-                    n(rect.height()),
-                    n(radius.max(0.0)),
-                );
-            };
-            // egui uses the same radius for the four corners in the logo.
-            let radius = f32::from(r.corner_radius.nw);
-            if r.fill != Color32::TRANSPARENT {
-                paint(out, r.rect, radius, fill(r.fill));
-            }
-            if !r.stroke.is_empty() {
-                let rect = r.rect.expand(offset);
-                paint(out, rect, radius + offset, stroke(r.stroke));
-            }
-        }
-        Shape::Circle(c) => {
-            let center = format!(
-                "cx=\"{}\" cy=\"{}\" r=\"{}\"",
-                n(c.center.x),
-                n(c.center.y),
-                n(c.radius)
-            );
-            if c.fill != Color32::TRANSPARENT {
-                let _ = writeln!(out, "  <circle {center} {}/>", fill(c.fill));
-            }
-            if !c.stroke.is_empty() {
-                let _ = writeln!(out, "  <circle {center} {}/>", stroke(c.stroke));
-            }
-        }
-        Shape::Path(p) => {
-            assert!(
-                !p.closed && p.fill == Color32::TRANSPARENT,
-                "unsupported path"
-            );
-            let epaint::ColorMode::Solid(color) = p.stroke.color else {
-                panic!("unsupported path color");
-            };
-            let points: Vec<String> = p
-                .points
-                .iter()
-                .map(|pt| format!("{},{}", n(pt.x), n(pt.y)))
-                .collect();
-            let _ = writeln!(
-                out,
-                "  <polyline points=\"{}\" {} stroke-linejoin=\"round\"/>",
-                points.join(" "),
-                stroke(Stroke::new(p.stroke.width, color)),
-            );
-        }
+        Shape::Vec(shapes) => shapes.into_iter().for_each(|shape| write_shape(svg, shape)),
+        Shape::Rect(rect) => write_rect_shape(svg, &rect),
+        Shape::Circle(circle) => write_circle(svg, &circle),
+        Shape::Path(path) => write_line(svg, &path),
         other => panic!("shape not supported in the SVG: {other:?}"),
     }
+}
+
+fn write_rect_shape(svg: &mut String, shape: &epaint::RectShape) {
+    // egui uses the same radius for the four corners in the logo.
+    let corner_radius = f32::from(shape.corner_radius.nw);
+    if shape.fill != Color32::TRANSPARENT {
+        write_rect(svg, shape.rect, corner_radius, &fill(shape.fill));
+    }
+    if !shape.stroke.is_empty() {
+        // The SVG stroke is on the middle of the outline: move the outline to put the stroke on
+        // the side that egui uses.
+        let offset = match shape.stroke_kind {
+            StrokeKind::Inside => -shape.stroke.width / 2.0,
+            StrokeKind::Middle => 0.0,
+            StrokeKind::Outside => shape.stroke.width / 2.0,
+        };
+        let outline = shape.rect.expand(offset);
+        write_rect(svg, outline, corner_radius + offset, &stroke(shape.stroke));
+    }
+}
+
+fn write_rect(svg: &mut String, rect: egui::Rect, corner_radius: f32, paint: &str) {
+    let _ = writeln!(
+        svg,
+        "  <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" {paint}/>",
+        decimal(rect.min.x),
+        decimal(rect.min.y),
+        decimal(rect.width()),
+        decimal(rect.height()),
+        decimal(corner_radius.max(0.0)),
+    );
+}
+
+fn write_circle(svg: &mut String, circle: &epaint::CircleShape) {
+    let geometry = format!(
+        "cx=\"{}\" cy=\"{}\" r=\"{}\"",
+        decimal(circle.center.x),
+        decimal(circle.center.y),
+        decimal(circle.radius)
+    );
+    if circle.fill != Color32::TRANSPARENT {
+        let _ = writeln!(svg, "  <circle {geometry} {}/>", fill(circle.fill));
+    }
+    if !circle.stroke.is_empty() {
+        let _ = writeln!(svg, "  <circle {geometry} {}/>", stroke(circle.stroke));
+    }
+}
+
+fn write_line(svg: &mut String, path: &epaint::PathShape) {
+    assert!(
+        !path.closed && path.fill == Color32::TRANSPARENT,
+        "unsupported path"
+    );
+    let epaint::ColorMode::Solid(color) = path.stroke.color else {
+        panic!("unsupported path color");
+    };
+    let points: Vec<String> = path
+        .points
+        .iter()
+        .map(|point| format!("{},{}", decimal(point.x), decimal(point.y)))
+        .collect();
+    let _ = writeln!(
+        svg,
+        "  <polyline points=\"{}\" {} stroke-linejoin=\"round\"/>",
+        points.join(" "),
+        stroke(Stroke::new(path.stroke.width, color)),
+    );
 }
 
 fn fill(color: Color32) -> String {
@@ -162,7 +171,7 @@ fn stroke(stroke: Stroke) -> String {
     format!(
         "fill=\"none\" stroke=\"{}\" stroke-width=\"{}\"",
         hex(stroke.color),
-        n(stroke.width)
+        decimal(stroke.width)
     )
 }
 
@@ -171,33 +180,33 @@ fn hex(color: Color32) -> String {
     format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
 }
 
-/// Number with at most 3 decimals and no trailing zeros.
-fn n(value: f32) -> String {
-    let s = format!("{value:.3}");
-    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+/// At most 3 decimals, and no trailing zeros.
+fn decimal(value: f32) -> String {
+    let rounded = format!("{value:.3}");
+    rounded
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned()
 }
 
 #[test]
 #[ignore = "generates the icon: make icon"]
 fn icon() {
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-    let images: Vec<RgbaImage> = SIZES.iter().map(|&s| render(s)).collect();
+    let images: Vec<RgbaImage> = ICO_SIZES.iter().map(|&size| render_logo(size)).collect();
 
-    // The corners are outside the rounded logo: they must be transparent.
     let largest = images.last().unwrap();
-    assert_eq!(
-        largest.get_pixel(0, 0).0[3],
-        0,
-        "the background is not transparent"
-    );
+    let corner_outside_the_rounded_logo = largest.get_pixel(0, 0);
+    let [.., alpha] = corner_outside_the_rounded_logo.0;
+    assert_eq!(alpha, 0, "the background is not transparent");
 
     let frames: Vec<IcoFrame> = images
         .iter()
-        .map(|img| {
+        .map(|image| {
             IcoFrame::as_png(
-                img.as_raw(),
-                img.width(),
-                img.height(),
+                image.as_raw(),
+                image.width(),
+                image.height(),
                 ExtendedColorType::Rgba8,
             )
             .unwrap()
@@ -206,7 +215,7 @@ fn icon() {
     let ico = std::fs::File::create(assets.join("icon.ico")).unwrap();
     IcoEncoder::new(ico).encode_images(&frames).unwrap();
     largest.save(assets.join("icon.png")).unwrap();
-    std::fs::write(assets.join("icon.svg"), svg()).unwrap();
+    std::fs::write(assets.join("icon.svg"), logo_svg()).unwrap();
 
     println!("{}", assets.join("icon.ico").display());
     println!("{}", assets.join("icon.png").display());

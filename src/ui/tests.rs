@@ -1,5 +1,3 @@
-//! Tests of the interaction with the window, without opening it.
-
 use std::path::PathBuf;
 
 use eframe::egui::{Key, Modifiers, accesskit::Role};
@@ -8,40 +6,39 @@ use egui_kittest::{Harness, kittest::Queryable};
 use super::*;
 use crate::config::Backup;
 
-fn harness(names: &[&str]) -> Harness<'static, BackupsApp> {
+fn open_window(names: &[&str]) -> Harness<'static, BackupsApp> {
     let config = Config {
         selected: 0,
-        backups: names.iter().map(|n| Backup::named(n)).collect(),
+        backups: names.iter().map(|name| Backup::named(name)).collect(),
     };
     let mut harness = Harness::builder()
         .with_size(egui::Vec2::from(WINDOW_SIZE))
         .with_step_dt(0.1)
-        .build_eframe(|cc| {
-            apply_theme(&cc.egui_ctx);
-            BackupsApp::with_config(config, false)
+        .build_eframe(|creation_context| {
+            apply_theme(&creation_context.egui_ctx);
+            BackupsApp::without_saving(config)
         });
     harness.run_steps(3);
     harness
 }
 
-/// Runs enough frames for the animations to finish.
-fn settle(harness: &mut Harness<'_, BackupsApp>) {
+fn finish_animations(harness: &mut Harness<'_, BackupsApp>) {
     harness.run_steps(10);
 }
 
 fn click_tab(harness: &mut Harness<'_, BackupsApp>, name: &str) {
     harness.get_by_role_and_label(Role::Tab, name).click();
-    settle(harness);
+    finish_animations(harness);
 }
 
 fn click_button(harness: &mut Harness<'_, BackupsApp>, label: &str) {
     harness.get_by_role_and_label(Role::Button, label).click();
-    settle(harness);
+    finish_animations(harness);
 }
 
-fn start(harness: &mut Harness<'_, BackupsApp>) {
+fn start_backup(harness: &mut Harness<'_, BackupsApp>) {
     let ctx = harness.ctx.clone();
-    harness.state_mut().start(&ctx);
+    harness.state_mut().start_backup(&ctx);
     harness.run_steps(1);
 }
 
@@ -53,59 +50,62 @@ fn name_field<'a>(harness: &'a Harness<'_, BackupsApp>, name: &'a str) -> egui_k
 
 fn focus_name(harness: &mut Harness<'_, BackupsApp>, name: &str) {
     name_field(harness, name).click();
-    settle(harness);
+    finish_animations(harness);
 }
 
 fn names(harness: &Harness<'_, BackupsApp>) -> Vec<String> {
     let backups = &harness.state().config.backups;
-    backups.iter().map(|b| b.name.clone()).collect()
+    backups.iter().map(|backup| backup.name.clone()).collect()
 }
 
 #[test]
 fn undo_does_not_bring_the_name_of_another_backup() {
-    let mut h = harness(&["documents", "work"]);
-    focus_name(&mut h, "documents");
-    name_field(&h, "documents").type_text("x");
-    settle(&mut h);
-    assert!(names(&h)[0].contains('x'), "{:?}", names(&h));
-    click_tab(&mut h, "work");
-    focus_name(&mut h, "work");
+    let mut window = open_window(&["documents", "work"]);
+    focus_name(&mut window, "documents");
+    name_field(&window, "documents").type_text("x");
+    finish_animations(&mut window);
+    assert!(names(&window)[0].contains('x'), "{:?}", names(&window));
+    click_tab(&mut window, "work");
+    focus_name(&mut window, "work");
     for _ in 0..3 {
-        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
-        settle(&mut h);
+        window.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        finish_animations(&mut window);
     }
-    assert_eq!(h.state().fields.name_input, "work");
-    assert_eq!(names(&h)[1], "work");
+    assert_eq!(window.state().form.name_input, "work");
+    assert_eq!(names(&window)[1], "work");
 }
 
 #[test]
-fn name_keeps_the_focus_when_the_slide_ends() {
-    let mut h = harness(&["documents", "work"]);
-    h.get_by_role_and_label(Role::Tab, "work").click();
-    h.run_steps(4);
-    assert!(h.state().switch.is_some());
-    name_field(&h, "work").focus();
-    settle(&mut h);
-    assert!(h.state().switch.is_none());
-    assert!(name_field(&h, "work").is_focused());
+fn name_keeps_the_focus_when_the_animation_ends() {
+    let mut window = open_window(&["documents", "work"]);
+    window.get_by_role_and_label(Role::Tab, "work").click();
+    window.run_steps(4);
+    assert!(window.state().outgoing_backup.is_some());
+    name_field(&window, "work").focus();
+    finish_animations(&mut window);
+    assert!(window.state().outgoing_backup.is_none());
+    assert!(name_field(&window, "work").is_focused());
 }
 
 #[test]
 fn backups_do_not_change_while_one_runs() {
     let low_space = engine::LowSpace {
-        needed_bytes: 2,
+        uncompressed_bytes: 2,
         free_bytes: 1,
     };
-    for task in [Task::idle(None), Task::waiting(low_space)] {
-        let mut h = harness(&["documents", "work"]);
-        h.state_mut().task = Some(task);
-        settle(&mut h);
-        click_tab(&mut h, "work");
-        click_button(&mut h, "New backup");
-        click_button(&mut h, "Delete");
-        assert_eq!(h.state().config.selected, 0);
-        assert_eq!(names(&h), ["documents", "work"]);
-        assert!(!h.state().fields.confirm_delete);
+    for task in [
+        Task::without_thread(None),
+        Task::without_thread_asking(low_space),
+    ] {
+        let mut window = open_window(&["documents", "work"]);
+        window.state_mut().task = Some(task);
+        finish_animations(&mut window);
+        click_tab(&mut window, "work");
+        click_button(&mut window, "New backup");
+        click_button(&mut window, "Delete");
+        assert_eq!(window.state().config.selected, 0);
+        assert_eq!(names(&window), ["documents", "work"]);
+        assert!(!window.state().form.is_confirming_delete);
     }
 }
 
@@ -114,54 +114,54 @@ fn result_goes_to_the_backup_that_ran() {
     let source = crate::test_dir("ui-run-source");
     let dest = crate::test_dir("ui-run-dest");
     std::fs::write(source.join("a.txt"), "a").unwrap();
-    let mut h = harness(&["documents", "work"]);
-    click_tab(&mut h, "work");
-    let backup = h.state_mut().config.current_mut();
+    let mut window = open_window(&["documents", "work"]);
+    click_tab(&mut window, "work");
+    let backup = window.state_mut().config.selected_backup_mut();
     backup.sources = vec![source];
     backup.destination = Some(dest);
-    start(&mut h);
+    start_backup(&mut window);
     for _ in 0..200 {
-        if h.state().task.is_none() {
+        if window.state().task.is_none() {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
-        h.run_steps(1);
+        window.run_steps(1);
     }
-    let backups = &h.state().config.backups;
+    let backups = &window.state().config.backups;
     assert!(backups[0].last_backup.is_none());
     let last = backups[1].last_backup.as_ref().unwrap();
     assert!(last.name.starts_with("work-"), "{}", last.name);
     // The message is about the backup that ran, so it does not stay with a different one.
-    click_tab(&mut h, "documents");
-    assert!(h.state().result.is_none());
+    click_tab(&mut window, "documents");
+    assert!(window.state().outcome.is_none());
 }
 
 #[test]
 fn delete_asks_first() {
-    let mut h = harness(&["documents", "work", "photos"]);
-    click_tab(&mut h, "work");
-    click_button(&mut h, "Delete");
-    click_button(&mut h, "Keep them");
-    assert_eq!(names(&h).len(), 3);
-    click_button(&mut h, "Delete");
-    click_button(&mut h, "Delete settings");
-    assert_eq!(names(&h), ["documents", "photos"]);
-    assert_eq!(h.state().config.selected, 0);
-    assert_eq!(h.state().fields.name_input, "documents");
+    let mut window = open_window(&["documents", "work", "photos"]);
+    click_tab(&mut window, "work");
+    click_button(&mut window, "Delete");
+    click_button(&mut window, "Keep them");
+    assert_eq!(names(&window).len(), 3);
+    click_button(&mut window, "Delete");
+    click_button(&mut window, "Delete settings");
+    assert_eq!(names(&window), ["documents", "photos"]);
+    assert_eq!(window.state().config.selected, 0);
+    assert_eq!(window.state().form.name_input, "documents");
 }
 
 #[test]
 fn start_closes_the_delete_question() {
     let source = crate::test_dir("ui-confirm-source");
     let dest = crate::test_dir("ui-confirm-dest");
-    let mut h = harness(&["documents", "work"]);
-    let backup = h.state_mut().config.current_mut();
+    let mut window = open_window(&["documents", "work"]);
+    let backup = window.state_mut().config.selected_backup_mut();
     backup.sources = vec![source];
     backup.destination = Some(dest);
-    click_button(&mut h, "Delete");
-    assert!(h.state().fields.confirm_delete);
-    start(&mut h);
-    assert!(!h.state().fields.confirm_delete);
+    click_button(&mut window, "Delete");
+    assert!(window.state().form.is_confirming_delete);
+    start_backup(&mut window);
+    assert!(!window.state().form.is_confirming_delete);
 }
 
 #[test]
@@ -170,13 +170,13 @@ fn names_that_are_not_valid_in_the_file_do_not_run() {
     for names in [["docs", "DOCS"], ["a/b", "work"]] {
         let source = crate::test_dir("ui-names-source");
         let dest = crate::test_dir("ui-names-dest");
-        let mut h = harness(&names);
-        let backup = h.state_mut().config.current_mut();
+        let mut window = open_window(&names);
+        let backup = window.state_mut().config.selected_backup_mut();
         backup.sources = vec![PathBuf::from(&source)];
         backup.destination = Some(dest.clone());
-        assert!(h.state().fields.name_error.is_some(), "{names:?}");
-        start(&mut h);
-        assert!(h.state().error.is_some());
+        assert!(window.state().form.name_error.is_some(), "{names:?}");
+        start_backup(&mut window);
+        assert!(window.state().error.is_some());
         assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
     }
 }
