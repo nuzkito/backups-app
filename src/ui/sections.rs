@@ -1,20 +1,74 @@
-//! Header, tab bar and configuration sections of the main panel: name, sources, exclusions
-//! and destination.
-
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, RichText};
 
+use super::widgets::{Answer, Confirmation, SectionHeader};
 use super::{BackupsApp, animation, format, logo, theme, widgets};
-use crate::config::{Backup, Config, same_name};
+use crate::config::{Backup, Config, is_same_name};
 use crate::engine;
+
+const FIELD_BUTTON_WIDTH: f32 = 80.0;
+
+/// What the user typed or clicked in the sections and is not in the configuration.
+#[derive(Clone, Default)]
+pub struct Form {
+    /// It can differ from the name of the backup while it is not valid.
+    pub name_input: String,
+    pub name_error: Option<String>,
+    pub is_confirming_delete: bool,
+    pub ignore_input: String,
+    /// Different each time that the window shows a backup. The egui state of the sections (undo
+    /// history, scroll position, heights) depends on it, so that "Undo" in the name field does
+    /// not bring the name of the previous backup.
+    pub view_id: u64,
+}
+
+impl Form {
+    pub fn for_selected_backup(config: &Config, view_id: u64) -> Self {
+        let name = &config.selected_backup().name;
+        Self {
+            name_input: name.clone(),
+            // The name can be wrong if the user edited `config.toml`.
+            name_error: name_error(name, &config.unselected_names()),
+            view_id,
+            ..Self::default()
+        }
+    }
+}
+
+fn name_error(name: &str, other_names: &[String]) -> Option<String> {
+    if let Err(e) = engine::validate_name(name) {
+        return Some(e.to_string());
+    }
+    other_names
+        .iter()
+        .any(|other_name| is_same_name(other_name, name))
+        .then(|| "Another backup has this name. Use a different name.".to_owned())
+}
+
+/// Copy of the previous backup while its sections move out of the window. The changes to it are
+/// not kept.
+pub struct OutgoingBackup {
+    pub backup: Backup,
+    pub form: Form,
+    pub can_delete: bool,
+    pub started_at: f64,
+    /// 1.0 if the new backup is on the right of the previous one, -1.0 if it is on the left.
+    pub direction: f32,
+}
+
+struct OutgoingFrame {
+    progress: f32,
+    direction: f32,
+    height: f32,
+}
 
 impl BackupsApp {
     pub(super) fn header(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::GAP;
+            ui.spacing_mut().item_spacing.x = theme::ICON_GAP;
             logo::paint(ui);
-            theme::lines(ui, |ui| {
+            theme::line_group(ui, |ui| {
                 ui.label(RichText::new("Backups App").heading().color(theme::TEXT));
                 ui.label(
                     RichText::new("Save your folders to a ZIP file.")
@@ -25,603 +79,446 @@ impl BackupsApp {
         });
     }
 
-    /// Tab bar: one tab for each backup and a tab that adds a backup. A green line under the
-    /// selected tab slides to the new tab. When the tabs do not fit, the bar scrolls
-    /// horizontally.
-    pub(super) fn backups_tabs(&mut self, ui: &mut egui::Ui, busy: bool) {
-        let mut select = None;
-        let mut add = false;
-        // The baseline goes under the indicator, but its position is known after the tabs.
-        let baseline_slot = ui.painter().add(egui::Shape::Noop);
-        let row = ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::TIGHT;
-            // "New backup" stays visible on the right, and only the backup tabs scroll.
-            let tabs_width = ui.available_width() - widgets::new_tab_width(ui) - theme::TIGHT;
-            let bar = egui::ScrollArea::horizontal()
-                .id_salt("backup-tabs")
-                .max_width(tabs_width)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = theme::TIGHT;
-                        let origin = ui.max_rect().min.to_vec2();
-                        let mut selected_rect = None;
-                        for (i, b) in self.config.backups.iter().enumerate() {
-                            let selected = i == self.config.selected;
-                            let response = widgets::tab(ui, i, &b.name, selected, !busy);
-                            if selected {
-                                if self.show_selected_tab {
-                                    // With space for the fade, so that it does not cover the tab.
-                                    let margin = egui::vec2(widgets::FADE_WIDTH, 0.0);
-                                    ui.scroll_to_rect(response.rect.expand2(margin), None);
-                                }
-                                selected_rect = Some(response.rect.translate(-origin));
-                            } else if response.clicked() {
-                                select = Some(i);
-                            }
-                        }
-                        if let Some(target) = selected_rect {
-                            let rect = self.slide_tab_highlight(ui, target);
-                            ui.painter()
-                                .add(widgets::tab_indicator(rect.translate(origin)));
-                        }
-                    });
-                });
-            if widgets::new_tab(ui, !busy).clicked() {
-                add = true;
-            }
-            // `inner_rect` can have more height than the tabs use.
-            let rect = egui::Rect::from_min_size(
-                bar.inner_rect.min,
-                egui::vec2(bar.inner_rect.width(), bar.content_size.y),
-            );
-            // Show that more tabs are hidden on a side.
-            let offset = bar.state.clamped_offset().x;
-            if offset > 0.5 {
-                widgets::fade_edge(ui, rect, egui::Align::Min);
-            }
-            if offset + rect.width() < bar.content_size.x - 0.5 {
-                widgets::fade_edge(ui, rect, egui::Align::Max);
-            }
-        });
-        self.show_selected_tab = false;
-        let row = row.response.rect;
-        ui.painter().set(
-            baseline_slot,
-            egui::Shape::hline(
-                ui.max_rect().x_range(),
-                row.bottom() - 0.5,
-                egui::Stroke::new(1.0, theme::BORDER),
-            ),
-        );
-        let now = ui.input(|i| i.time);
-        if let Some(i) = select {
-            self.select(i, now);
-        }
-        if add {
-            self.switch_backup(now, Config::add);
-        }
-    }
-
-    /// Position of the tab highlight in this frame: between the previous tab and `target`
-    /// while it moves, and `target` after.
-    fn slide_tab_highlight(&mut self, ui: &egui::Ui, target: egui::Rect) -> egui::Rect {
-        let rect = match &self.tab_slide {
-            Some(slide) => {
-                let (rect, done) = slide.at(target, ui.input(|i| i.time));
-                if done {
-                    self.tab_slide = None;
-                } else {
-                    ui.ctx().request_repaint();
-                }
-                rect
-            }
-            None => target,
-        };
-        self.tab_highlight = Some(rect);
-        rect
-    }
-
-    /// Sections of the selected backup. After a change of backup, the sections of the previous
-    /// backup move out of the window to one side, and the new ones come in from the other side.
+    /// After a change of backup, the sections of the previous backup move out of the window to
+    /// one side, and the new ones come in from the other side.
     pub(super) fn sections(&mut self, ui: &mut egui::Ui, busy: bool) {
         let width = ui.available_width();
-        let top = ui.cursor().min;
-        let now = ui.input(|i| i.time);
-        // Far enough that the sections start and end outside the window.
-        let distance = width + 2.0 * theme::GUTTER;
+        let top_left = ui.cursor().min;
+        let offscreen_distance = width + 2.0 * theme::WINDOW_MARGIN;
 
-        let mut progress = None;
-        let mut outgoing_height = 0.0;
-        if let Some(switch) = &mut self.switch {
-            let t = animation::progress(
-                now,
-                switch.started,
-                0.0,
-                animation::SWITCH,
-                egui::emath::easing::cubic_in_out,
-            );
-            let x = -switch.direction * t * distance;
-            let view = switch.fields.view;
-            outgoing_height = layer(ui, view, top + egui::vec2(x, 0.0), width, |ui| {
-                Sections {
-                    backup: &mut switch.backup,
-                    fields: &mut switch.fields,
-                    other_names: &[],
-                    can_delete: switch.can_delete,
-                    busy,
-                    frozen: true,
-                    animate_height: false,
-                }
-                .show(ui);
-            })
-            .0;
-            progress = Some((t, switch.direction));
-            if t < 1.0 {
-                ui.ctx().request_repaint();
-            } else {
-                self.switch = None;
-            }
-        }
-
-        let other_names = self.config.other_names();
-        let can_delete = self.config.backups.len() > 1;
-        let x = progress.map_or(0.0, |(t, direction)| direction * (1.0 - t) * distance);
-        let view = self.fields.view;
-        let (height, actions) = layer(ui, view, top + egui::vec2(x, 0.0), width, |ui| {
+        let outgoing = self.outgoing_sections(ui, offscreen_distance, busy);
+        let offset_x = outgoing.as_ref().map_or(0.0, |outgoing| {
+            outgoing.direction * (1.0 - outgoing.progress) * offscreen_distance
+        });
+        let other_names = self.config.unselected_names();
+        let can_delete = self.config.has_several_backups();
+        let view_id = self.form.view_id;
+        let position = top_left + egui::vec2(offset_x, 0.0);
+        let (incoming_height, changes) = show_floating(ui, view_id, position, width, |ui| {
             Sections {
-                backup: self.config.current_mut(),
-                fields: &mut self.fields,
+                backup: self.config.selected_backup_mut(),
+                form: &mut self.form,
                 other_names: &other_names,
                 can_delete,
                 busy,
-                frozen: false,
-                animate_height: progress.is_none(),
+                can_open_dialogs: true,
+                animate_height: outgoing.is_none(),
             }
             .show(ui)
         });
-        let height = match progress {
-            Some((t, _)) => outgoing_height + (height - outgoing_height) * t,
-            None => height,
-        };
+        let height = outgoing.map_or(incoming_height, |outgoing| {
+            animation::interpolate(outgoing.height, incoming_height, outgoing.progress)
+        });
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
 
-        if actions.changed {
-            self.save();
+        if changes.backup_edited {
+            self.save_config();
         }
-        if actions.delete {
-            self.switch_backup(now, Config::remove_current);
+        if changes.delete_confirmed {
+            self.switch_backup(animation::now(ui), Config::remove_selected);
         }
+    }
+
+    fn outgoing_sections(
+        &mut self,
+        ui: &mut egui::Ui,
+        offscreen_distance: f32,
+        busy: bool,
+    ) -> Option<OutgoingFrame> {
+        let outgoing = self.outgoing_backup.as_mut()?;
+        let direction = outgoing.direction;
+        let progress = animation::eased_progress(
+            animation::now(ui),
+            outgoing.started_at,
+            animation::BACKUP_SWITCH_SECONDS,
+            egui::emath::easing::cubic_in_out,
+        );
+        let view_id = outgoing.form.view_id;
+        let offset_x = -direction * progress * offscreen_distance;
+        let position = ui.cursor().min + egui::vec2(offset_x, 0.0);
+        let width = ui.available_width();
+        let (height, _) = show_floating(ui, view_id, position, width, |ui| {
+            Sections {
+                backup: &mut outgoing.backup,
+                form: &mut outgoing.form,
+                other_names: &[],
+                can_delete: outgoing.can_delete,
+                busy,
+                can_open_dialogs: false,
+                animate_height: false,
+            }
+            .show(ui)
+        });
+        if progress < 1.0 {
+            ui.ctx().request_repaint();
+        } else {
+            self.outgoing_backup = None;
+        }
+        Some(OutgoingFrame {
+            progress,
+            direction,
+            height,
+        })
     }
 }
 
-/// Lays out `add_contents` from `pos`, with `width`, in a child `Ui` that does not take space in
-/// `ui`. `view` identifies the contents (see `Fields::view`). Returns the height of the contents.
-fn layer<R>(
+/// The contents do not take space in `ui`. Returns their height.
+fn show_floating<R>(
     ui: &mut egui::Ui,
-    view: u64,
-    pos: egui::Pos2,
+    view_id: u64,
+    position: egui::Pos2,
     width: f32,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> (f32, R) {
     let mut child = ui.new_child(
         egui::UiBuilder::new()
-            .id_salt(("sections", view))
+            .id_salt(("sections", view_id))
             .max_rect(egui::Rect::from_min_size(
-                pos,
+                position,
                 egui::vec2(width, f32::INFINITY),
             ))
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    child.spacing_mut().item_spacing.y = theme::PAD;
+    child.spacing_mut().item_spacing.y = theme::BOX_GAP;
     let inner = add_contents(&mut child);
     (child.min_rect().height(), inner)
 }
 
-/// Values of the fields of the sections that are not in the configuration.
-#[derive(Clone, Default)]
-pub struct Fields {
-    /// Text of the name field. It can differ from the name of the backup while it is not valid.
-    pub name_input: String,
-    /// Why `name_input` is not a valid name.
-    pub name_error: Option<String>,
-    /// The user clicked "Delete" and must confirm.
-    pub confirm_delete: bool,
-    pub ignore_input: String,
-    /// Different each time that the window shows a backup. The egui state of the sections (undo
-    /// history, scroll position, heights) depends on it, so that "Undo" in the name field does
-    /// not bring the name of the previous backup.
-    pub view: u64,
-}
-
-impl Fields {
-    /// Fields for the selected backup. Its name can be wrong if the user edited `config.toml`.
-    pub fn new(config: &Config, view: u64) -> Self {
-        let name = &config.current().name;
-        Self {
-            name_input: name.clone(),
-            name_error: name_error(name, &config.other_names()),
-            view,
-            ..Self::default()
-        }
-    }
-}
-
-/// Why a backup cannot have this name. Case is ignored in the comparison with the other names,
-/// because Windows ignores it in file names.
-fn name_error(name: &str, other_names: &[String]) -> Option<String> {
-    match engine::check_name(name) {
-        Err(e) => Some(e.to_string()),
-        Ok(()) if other_names.iter().any(|n| same_name(n, name)) => {
-            Some("Another backup has this name. Use a different name.".to_owned())
-        }
-        Ok(()) => None,
-    }
-}
-
-/// Sections of the previous backup while they move out of the window. It is a copy: the
-/// changes to it are not kept.
-pub struct Switch {
-    pub backup: Backup,
-    pub fields: Fields,
-    pub can_delete: bool,
-    pub started: f64,
-    /// 1.0 if the new backup is on the right of the previous one, -1.0 if it is on the left.
-    pub direction: f32,
-}
-
-/// What the user did in the sections that the app must apply.
 #[derive(Default)]
-struct Actions {
-    /// The backup changed and the configuration must be saved.
-    changed: bool,
-    /// The user confirmed the deletion of the backup.
-    delete: bool,
+struct Changes {
+    backup_edited: bool,
+    delete_confirmed: bool,
 }
 
-/// Configuration sections of one backup.
 struct Sections<'a> {
     backup: &'a mut Backup,
-    fields: &'a mut Fields,
-    /// Names of the other backups. The name of this backup must be different.
+    form: &'a mut Form,
     other_names: &'a [String],
-    /// `false` if it is the only backup.
     can_delete: bool,
     busy: bool,
-    /// A copy that moves out of the window: no file dialogs open from it.
-    frozen: bool,
-    /// When the contents of a section change height, the section changes height gradually.
+    can_open_dialogs: bool,
     animate_height: bool,
 }
 
 impl Sections<'_> {
-    fn show(mut self, ui: &mut egui::Ui) -> Actions {
-        let mut actions = Actions::default();
-        self.name_section(ui, &mut actions);
-        self.sources_section(ui, &mut actions);
-        self.ignored_section(ui, &mut actions);
-        self.destination_section(ui, &mut actions);
-        actions
+    fn show(mut self, ui: &mut egui::Ui) -> Changes {
+        let mut changes = Changes::default();
+        self.name_section(ui, &mut changes);
+        self.sources_section(ui, &mut changes);
+        self.ignored_section(ui, &mut changes);
+        self.destination_section(ui, &mut changes);
+        changes
     }
 
-    fn name_section(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
-        let busy = self.busy;
-        widgets::section(
-            ui,
-            1,
-            self.animate_height,
-            "Name",
-            "Each ZIP file of this backup starts with this name.",
-            None,
-            |ui| {
-                let deletable = !busy && self.can_delete;
-                // Right to left: the button takes the space it needs, and the name field takes
-                // the rest.
-                let row = egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT);
-                let layout = egui::Layout::right_to_left(egui::Align::Center);
-                ui.allocate_ui_with_layout(row, layout, |ui| {
-                    let mut delete = ui.add_enabled(
-                        deletable && !self.fields.confirm_delete,
-                        egui::Button::new("Delete").min_size(egui::Vec2::new(80.0, 0.0)),
-                    );
-                    if !self.can_delete {
-                        delete =
-                            delete.on_disabled_hover_text("You cannot delete the only backup.");
-                    }
-                    if delete.clicked() {
-                        self.fields.confirm_delete = true;
-                    }
-                    let edit = ui.add_enabled(
-                        !busy,
-                        egui::TextEdit::singleline(&mut self.fields.name_input)
-                            // The automatic id changes when the previous backup is out of the
-                            // window, and the field would lose the focus.
-                            .id_salt("name")
-                            .char_limit(engine::NAME_MAX + 2)
-                            .desired_width(ui.available_width())
-                            .min_size(egui::Vec2::new(0.0, theme::CONTROL_HEIGHT))
-                            .align(egui::Align2::LEFT_CENTER)
-                            .margin(egui::Margin::symmetric(10, 0))
-                            .hint_text("For example, documents"),
-                    );
-                    if edit.changed() {
-                        self.rename(actions);
-                    }
-                });
-                match &self.fields.name_error {
-                    Some(e) => {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(e).size(12.5).color(theme::Tone::Error.fg()),
-                            )
-                            .wrap(),
-                        );
-                    }
-                    None => {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "File name: {}-YYYY-MM-DD-HH-MM-SS.zip",
-                                    self.backup.name
-                                ))
-                                .size(12.5)
-                                .color(theme::TEXT_WEAK),
-                            )
-                            .truncate(),
-                        );
-                    }
-                }
-                if self.fields.confirm_delete && deletable {
-                    let title = format!("Delete the settings of \"{}\"?", self.backup.name);
-                    let text = "Backups App forgets the name, folders, exclusions and \
-                                destination of this backup. It does not delete any ZIP file: \
-                                the backups that it made stay in the destination folder.";
-                    match confirm_banner(ui, &title, text, "Delete settings", "Keep them") {
-                        Some(true) => actions.delete = true,
-                        Some(false) => self.fields.confirm_delete = false,
-                        None => {}
-                    }
-                }
-            },
+    fn name_section(&mut self, ui: &mut egui::Ui, changes: &mut Changes) {
+        let header = SectionHeader {
+            step: 1,
+            title: "Name",
+            subtitle: "Each ZIP file of this backup starts with this name.",
+            count: None,
+        };
+        widgets::section(ui, header, self.animate_height, |ui| {
+            self.name_row(ui, changes);
+            self.name_error_or_file_name(ui);
+            if self.form.is_confirming_delete && self.is_delete_enabled() {
+                self.delete_confirmation(ui, changes);
+            }
+        });
+    }
+
+    fn is_delete_enabled(&self) -> bool {
+        !self.busy && self.can_delete
+    }
+
+    fn name_row(&mut self, ui: &mut egui::Ui, changes: &mut Changes) {
+        let size = egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT);
+        // Right to left: the button takes the space it needs, and the name field takes the rest.
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        ui.allocate_ui_with_layout(size, layout, |ui| {
+            self.delete_button(ui);
+            let name_field = ui.add_enabled(
+                !self.busy,
+                text_field(&mut self.form.name_input, ui.available_width())
+                    // The automatic id changes when the previous backup is out of the window,
+                    // and the field would lose the focus.
+                    .id_salt("name")
+                    // The user can go over the limit, and then sees the error.
+                    .char_limit(engine::NAME_MAX_CHARS + 2)
+                    .hint_text("For example, documents"),
+            );
+            if name_field.changed() {
+                self.apply_name_input(changes);
+            }
+        });
+    }
+
+    fn delete_button(&mut self, ui: &mut egui::Ui) {
+        let mut button = ui.add_enabled(
+            self.is_delete_enabled() && !self.form.is_confirming_delete,
+            egui::Button::new("Delete").min_size(egui::vec2(FIELD_BUTTON_WIDTH, 0.0)),
         );
+        if !self.can_delete {
+            button = button.on_disabled_hover_text("You cannot delete the only backup.");
+        }
+        if button.clicked() {
+            self.form.is_confirming_delete = true;
+        }
     }
 
-    /// Applies the text of the name field to the backup if it is a valid name. Spaces at the
-    /// start and the end are ignored, so that the user can type a name with spaces.
-    fn rename(&mut self, actions: &mut Actions) {
-        let name = self.fields.name_input.trim();
-        self.fields.name_error = name_error(name, self.other_names);
-        if self.fields.name_error.is_none() && self.backup.name != name {
+    /// Spaces at the start and the end are ignored, so that the user can type a name with spaces.
+    fn apply_name_input(&mut self, changes: &mut Changes) {
+        let name = self.form.name_input.trim();
+        self.form.name_error = name_error(name, self.other_names);
+        if self.form.name_error.is_none() && self.backup.name != name {
             self.backup.name = name.to_owned();
-            actions.changed = true;
+            changes.backup_edited = true;
         }
     }
 
-    fn sources_section(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
-        let busy = self.busy;
-        let count = self.backup.sources.len();
-        widgets::section(
-            ui,
-            2,
-            self.animate_height,
-            "Sources",
-            "Folders included in each backup.",
-            (count > 0).then_some(count),
-            |ui| {
-                let mut remove = None;
-                if count > 0 {
-                    egui::ScrollArea::vertical()
-                        .max_height(200.0)
-                        .id_salt("sources")
-                        .show(ui, |ui| {
-                            for (i, s) in self.backup.sources.iter().enumerate() {
-                                if folder_row(ui, Some(s), |ui| {
-                                    widgets::remove_button(ui, !busy, 26.0)
-                                })
-                                .clicked()
-                                {
-                                    remove = Some(i);
-                                }
-                            }
-                        });
-                }
-                if let Some(i) = remove {
-                    self.backup.sources.remove(i);
-                    actions.changed = true;
-                }
-                if widgets::add_button(ui, "Add folder", !busy).clicked()
-                    && !self.frozen
-                    && let Some(p) = rfd::FileDialog::new().pick_folder()
-                    && !self.backup.sources.contains(&p)
-                {
-                    self.backup.sources.push(p);
-                    actions.changed = true;
-                }
-            },
-        );
+    fn name_error_or_file_name(&self, ui: &mut egui::Ui) {
+        let label = match &self.form.name_error {
+            Some(error) => {
+                egui::Label::new(theme::note_text(error).color(theme::Tone::Error.fg())).wrap()
+            }
+            None => egui::Label::new(theme::note_text(format!(
+                "File name: {}-YYYY-MM-DD-HH-MM-SS.zip",
+                self.backup.name
+            )))
+            .truncate(),
+        };
+        ui.add(label);
     }
 
-    fn destination_section(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
-        let busy = self.busy;
-        widgets::section(
-            ui,
-            4,
-            self.animate_height,
-            "Destination",
-            "Folder where the ZIP file of each backup is saved.",
-            None,
-            |ui| {
-                let destination = self.backup.destination.as_deref();
-                let label = if destination.is_some() {
-                    "Change"
-                } else {
-                    "Choose"
-                };
-                let clicked = folder_row(ui, destination, |ui| {
-                    ui.add_enabled(!busy, egui::Button::new(label)).clicked()
-                });
-                if clicked
-                    && !self.frozen
-                    && let Some(p) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.backup.destination = Some(p);
-                    actions.changed = true;
-                }
-            },
-        );
+    fn delete_confirmation(&mut self, ui: &mut egui::Ui, changes: &mut Changes) {
+        let confirmation = Confirmation {
+            question: &format!("Delete the settings of \"{}\"?", self.backup.name),
+            explanation: "Backups App forgets the name, folders, exclusions and \
+                          destination of this backup. It does not delete any ZIP file: \
+                          the backups that it made stay in the destination folder.",
+            yes: "Delete settings",
+            no: "Keep them",
+        };
+        match widgets::confirm_banner(ui, confirmation) {
+            Some(Answer::Yes) => changes.delete_confirmed = true,
+            Some(Answer::No) => self.form.is_confirming_delete = false,
+            None => {}
+        }
     }
 
-    fn ignored_section(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
-        let busy = self.busy;
-        let count = self.backup.ignored.len();
-        let mut remove = None;
-        let mut add = false;
-        widgets::section(
-            ui,
-            3,
-            self.animate_height,
-            "Exclusions",
-            "Names of files and folders that are not copied. Supports * and ?.",
-            (count > 0).then_some(count),
-            |ui| {
-                if count > 0 {
-                    ui.horizontal_wrapped(|ui| {
-                        for (i, p) in self.backup.ignored.iter().enumerate() {
-                            if widgets::chip(ui, p, !busy) {
-                                remove = Some(i);
-                            }
-                        }
+    fn sources_section(&mut self, ui: &mut egui::Ui, changes: &mut Changes) {
+        let header = SectionHeader {
+            step: 2,
+            title: "Sources",
+            subtitle: "Folders included in each backup.",
+            count: non_zero(self.backup.sources.len()),
+        };
+        widgets::section(ui, header, self.animate_height, |ui| {
+            if let Some(index) = self.source_list(ui) {
+                self.backup.sources.remove(index);
+                changes.backup_edited = true;
+            }
+            if widgets::add_button(ui, "Add folder", !self.busy).clicked()
+                && let Some(folder) = self.pick_folder()
+                && !self.backup.sources.contains(&folder)
+            {
+                self.backup.sources.push(folder);
+                changes.backup_edited = true;
+            }
+        });
+    }
+
+    /// Returns the index of the source that the user removes.
+    fn source_list(&self, ui: &mut egui::Ui) -> Option<usize> {
+        if self.backup.sources.is_empty() {
+            return None;
+        }
+        let mut removed_index = None;
+        egui::ScrollArea::vertical()
+            .max_height(200.0)
+            .id_salt("sources")
+            .show(ui, |ui| {
+                for (index, source) in self.backup.sources.iter().enumerate() {
+                    let remove_button = folder_row(ui, Some(source), |ui| {
+                        widgets::remove_button(ui, !self.busy, 26.0)
                     });
-                }
-
-                ui.horizontal(|ui| {
-                    let button_width = 80.0;
-                    let edit = ui.add_enabled(
-                        !busy,
-                        egui::TextEdit::singleline(&mut self.fields.ignore_input)
-                            .id_salt("pattern")
-                            .desired_width(
-                                ui.available_width() - button_width - ui.spacing().item_spacing.x,
-                            )
-                            .min_size(egui::Vec2::new(0.0, theme::CONTROL_HEIGHT))
-                            .align(egui::Align2::LEFT_CENTER)
-                            .font(egui::TextStyle::Monospace)
-                            .margin(egui::Margin::symmetric(10, 0))
-                            .hint_text("Add a pattern, for example *.log"),
-                    );
-                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        add = true;
-                        edit.request_focus();
+                    if remove_button.clicked() {
+                        removed_index = Some(index);
                     }
-                    let can_add = !busy && !self.fields.ignore_input.trim().is_empty();
-                    if ui
-                        .add_enabled(
-                            can_add,
-                            egui::Button::new("Add").min_size(egui::Vec2::new(button_width, 0.0)),
-                        )
-                        .clicked()
-                    {
-                        add = true;
-                    }
-                });
-            },
-        );
-
-        if remove.is_none() && !add {
-            return;
-        }
-        let patterns = &mut self.backup.ignored;
-        if let Some(i) = remove {
-            patterns.remove(i);
-        }
-        if add {
-            for p in split_patterns(&self.fields.ignore_input) {
-                if !patterns.iter().any(|q| q.eq_ignore_ascii_case(p)) {
-                    patterns.push(p.to_owned());
                 }
-            }
-            self.fields.ignore_input.clear();
-        }
-        actions.changed = true;
+            });
+        removed_index
     }
-}
 
-/// Warning with a question, an explanation and two buttons. Returns `Some(true)` if the user
-/// clicks `yes`, `Some(false)` if the user clicks `no`, and `None` if the user clicks nothing.
-fn confirm_banner(ui: &mut egui::Ui, title: &str, text: &str, yes: &str, no: &str) -> Option<bool> {
-    widgets::banner(ui, theme::Tone::Warn, title, |ui| {
-        ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme::TEXT_WEAK)).wrap());
-        ui.horizontal(|ui| {
-            if ui.button(yes).clicked() {
-                Some(true)
-            } else if ui.button(no).clicked() {
-                Some(false)
-            } else {
-                None
+    fn pick_folder(&self) -> Option<PathBuf> {
+        if !self.can_open_dialogs {
+            return None;
+        }
+        rfd::FileDialog::new().pick_folder()
+    }
+
+    fn ignored_section(&mut self, ui: &mut egui::Ui, changes: &mut Changes) {
+        let header = SectionHeader {
+            step: 3,
+            title: "Exclusions",
+            subtitle: "Names of files and folders that are not copied. Supports * and ?.",
+            count: non_zero(self.backup.ignored.len()),
+        };
+        let (removed_index, add_requested) =
+            widgets::section(ui, header, self.animate_height, |ui| {
+                (self.ignored_chips(ui), self.ignore_input_row(ui))
+            });
+
+        if let Some(index) = removed_index {
+            self.backup.ignored.remove(index);
+            changes.backup_edited = true;
+        }
+        if add_requested {
+            self.add_typed_patterns();
+            changes.backup_edited = true;
+        }
+    }
+
+    /// Returns the index of the pattern that the user removes.
+    fn ignored_chips(&self, ui: &mut egui::Ui) -> Option<usize> {
+        if self.backup.ignored.is_empty() {
+            return None;
+        }
+        let mut removed_index = None;
+        ui.horizontal_wrapped(|ui| {
+            for (index, pattern) in self.backup.ignored.iter().enumerate() {
+                if widgets::removable_chip(ui, pattern, !self.busy).clicked() {
+                    removed_index = Some(index);
+                }
             }
+        });
+        removed_index
+    }
+
+    /// Returns `true` if the user adds the typed patterns.
+    fn ignore_input_row(&mut self, ui: &mut egui::Ui) -> bool {
+        ui.horizontal(|ui| {
+            let field_width =
+                ui.available_width() - FIELD_BUTTON_WIDTH - ui.spacing().item_spacing.x;
+            let pattern_field = ui.add_enabled(
+                !self.busy,
+                text_field(&mut self.form.ignore_input, field_width)
+                    .id_salt("pattern")
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("Add a pattern, for example *.log"),
+            );
+            let enter_pressed =
+                pattern_field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if enter_pressed {
+                pattern_field.request_focus();
+            }
+            let can_add = !self.busy && !self.form.ignore_input.trim().is_empty();
+            let add_button = ui.add_enabled(
+                can_add,
+                egui::Button::new("Add").min_size(egui::vec2(FIELD_BUTTON_WIDTH, 0.0)),
+            );
+            enter_pressed || add_button.clicked()
         })
         .inner
-    })
+    }
+
+    fn add_typed_patterns(&mut self) {
+        let patterns = &mut self.backup.ignored;
+        for typed in split_patterns(&self.form.ignore_input) {
+            if !patterns
+                .iter()
+                .any(|pattern| pattern.eq_ignore_ascii_case(typed))
+            {
+                patterns.push(typed.to_owned());
+            }
+        }
+        self.form.ignore_input.clear();
+    }
+
+    fn destination_section(&mut self, ui: &mut egui::Ui, changes: &mut Changes) {
+        let header = SectionHeader {
+            step: 4,
+            title: "Destination",
+            subtitle: "Folder where the ZIP file of each backup is saved.",
+            count: None,
+        };
+        widgets::section(ui, header, self.animate_height, |ui| {
+            let destination = self.backup.destination.as_deref();
+            let button_text = match destination {
+                Some(_) => "Change",
+                None => "Choose",
+            };
+            let button = folder_row(ui, destination, |ui| {
+                ui.add_enabled(!self.busy, egui::Button::new(button_text))
+            });
+            if button.clicked()
+                && let Some(folder) = self.pick_folder()
+            {
+                self.backup.destination = Some(folder);
+                changes.backup_edited = true;
+            }
+        });
+    }
 }
 
-/// Splits the text of the input field into patterns: the user can type several, separated by
-/// commas.
+fn non_zero(count: usize) -> Option<usize> {
+    (count > 0).then_some(count)
+}
+
+fn text_field(text: &mut String, width: f32) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text)
+        .desired_width(width)
+        .min_size(egui::vec2(0.0, theme::CONTROL_HEIGHT))
+        .align(egui::Align2::LEFT_CENTER)
+        .margin(egui::Margin::symmetric(10, 0))
+}
+
 fn split_patterns(text: &str) -> impl Iterator<Item = &str> {
     text.split([',', '\n'])
         .map(str::trim)
-        .filter(|p| !p.is_empty())
+        .filter(|pattern| !pattern.is_empty())
 }
 
-/// Folder row: icon, name and path on two lines, and whatever `right` adds on the right.
 fn folder_row<R>(
     ui: &mut egui::Ui,
-    path: Option<&Path>,
-    right: impl FnOnce(&mut egui::Ui) -> R,
+    folder: Option<&Path>,
+    add_right_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     egui::Frame::new()
-        .fill(theme::INSET)
+        .fill(theme::INSET_BG)
         .stroke(egui::Stroke::new(1.0, theme::BORDER))
-        .corner_radius(egui::CornerRadius::same(3))
-        .inner_margin(theme::margin(theme::SPACE))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS_SMALL))
+        .inner_margin(theme::margin(theme::ITEM_GAP))
         .show(ui, |ui| {
-            egui::Sides::new()
-                .shrink_left()
-                .truncate()
-                .show(
-                    ui,
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = theme::GAP;
-                        widgets::folder_tile(ui, path.is_some());
-                        theme::lines(ui, |ui| {
-                            let (name, detail, name_color) = match path {
-                                Some(path) => {
-                                    let (name, parent) = format::split_path(path);
-                                    (name, parent, theme::TEXT)
-                                }
-                                None => (
-                                    "No destination folder".to_owned(),
-                                    "Choose where to save the backups.".to_owned(),
-                                    theme::TEXT_WEAK,
-                                ),
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(name)
-                                        .family(theme::semibold())
-                                        .color(name_color),
-                                )
-                                .truncate(),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(detail).size(12.0).color(theme::TEXT_WEAK),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    },
-                    right,
-                )
-                .1
+            let (_, right) = egui::Sides::new().shrink_left().truncate().show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = theme::ICON_GAP;
+                    widgets::folder_icon(ui, folder.is_some());
+                    folder_name_and_parent(ui, folder);
+                },
+                add_right_contents,
+            );
+            right
         })
         .inner
+}
+
+fn folder_name_and_parent(ui: &mut egui::Ui, folder: Option<&Path>) {
+    let (title, detail, title_color) = match folder {
+        Some(folder) => {
+            let (name, parent) = format::split_path(folder);
+            (name, parent, theme::TEXT)
+        }
+        None => (
+            "No destination folder".to_owned(),
+            "Choose where to save the backups.".to_owned(),
+            theme::TEXT_WEAK,
+        ),
+    };
+    theme::line_group(ui, |ui| {
+        ui.add(egui::Label::new(theme::semibold_text(title).color(title_color)).truncate());
+        ui.add(
+            egui::Label::new(RichText::new(detail).size(12.0).color(theme::TEXT_WEAK)).truncate(),
+        );
+    });
 }

@@ -1,24 +1,23 @@
-//! Walks the source folders and computes the name of each entry inside the ZIP.
-
-use std::fs;
+use std::fs::{self, DirEntry, Metadata};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::Skipped;
-use super::ignore::Ignore;
+use super::SkippedPath;
+use super::ignore::IgnorePatterns;
 
 #[derive(Debug)]
-pub enum Kind {
-    Dir,
+pub enum EntryKind {
+    Folder,
     File,
 }
 
 #[derive(Debug)]
 pub struct Entry {
-    pub path: PathBuf,
-    /// Name inside the ZIP, with `/` as the separator.
-    pub name: String,
-    pub kind: Kind,
+    pub source_path: PathBuf,
+    /// With `/` as the separator.
+    pub zip_path: String,
+    pub kind: EntryKind,
     /// `None` if the system does not give the modification time.
     pub modified: Option<SystemTime>,
 }
@@ -26,104 +25,131 @@ pub struct Entry {
 #[derive(Debug, Default)]
 pub struct Scan {
     pub entries: Vec<Entry>,
-    pub skipped: Vec<Skipped>,
+    pub skipped: Vec<SkippedPath>,
     pub total_files: u64,
     pub total_bytes: u64,
 }
 
-/// Unique root names: `Fotos`, `Fotos (2)`.
-fn root_names(sources: &[PathBuf]) -> Vec<String> {
-    let mut used: Vec<String> = Vec::new();
-    for s in sources {
-        let base = s
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "root".to_string());
-        let mut name = base.clone();
-        let mut n = 2;
-        while used.contains(&name) {
-            name = format!("{base} ({n})");
-            n += 1;
+/// A source folder is never ignored, even if its name matches, and a source that is a link is
+/// followed.
+pub fn scan(sources: &[PathBuf], ignore: &IgnorePatterns) -> Scan {
+    let mut scan = Scan::default();
+    for (source, root_name) in sources.iter().zip(unique_root_names(sources)) {
+        match fs::metadata(source) {
+            Ok(metadata) => scan.add_tree(source, root_name, metadata, ignore),
+            Err(e) => scan.add_skipped(source, e),
         }
-        used.push(name);
+    }
+    scan
+}
+
+/// Sources with the same folder name get a number: `Fotos`, `Fotos (2)`.
+fn unique_root_names(sources: &[PathBuf]) -> Vec<String> {
+    let mut used: Vec<String> = Vec::new();
+    for source in sources {
+        let folder_name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "root".to_string());
+        let mut unique_name = folder_name.clone();
+        let mut number = 2;
+        while used.contains(&unique_name) {
+            unique_name = format!("{folder_name} ({number})");
+            number += 1;
+        }
+        used.push(unique_name);
     }
     used
 }
 
-fn skip(out: &mut Scan, path: &Path, err: std::io::Error) {
-    out.skipped.push(Skipped {
-        path: path.to_path_buf(),
-        reason: err.to_string(),
-    });
+struct PendingItem {
+    source_path: PathBuf,
+    zip_path: String,
+    metadata: Metadata,
 }
 
-/// Adds `path` (a folder or a file, with the metadata `meta`) and, for a folder, all its
-/// contents: each folder before its contents, in name order. Symbolic links and other special
-/// file types are ignored (links are not followed). Uses a stack, not recursion: a very deep
-/// tree cannot overflow the stack of the thread.
-///
-/// The metadata of the contents comes from the folder listing (`DirEntry::metadata`), which on
-/// Windows does not need a separate system call for each file.
-fn walk(path: &Path, name: String, meta: fs::Metadata, ignore: &Ignore, out: &mut Scan) {
-    let mut pending = vec![(path.to_path_buf(), name, meta)];
-    while let Some((path, name, meta)) = pending.pop() {
-        let modified = meta.modified().ok();
-        if meta.is_file() {
-            out.total_files += 1;
-            out.total_bytes += meta.len();
-            out.entries.push(Entry {
-                path,
-                name,
-                kind: Kind::File,
-                modified,
-            });
-            continue;
+impl Scan {
+    /// Adds each folder before its contents, in name order. Symbolic links and other special file
+    /// types are ignored (links are not followed). Uses a stack, not recursion: a very deep tree
+    /// cannot overflow the stack of the thread.
+    fn add_tree(
+        &mut self,
+        root: &Path,
+        root_name: String,
+        metadata: Metadata,
+        ignore: &IgnorePatterns,
+    ) {
+        let mut stack = vec![PendingItem {
+            source_path: root.to_path_buf(),
+            zip_path: root_name,
+            metadata,
+        }];
+        while let Some(item) = stack.pop() {
+            if item.metadata.is_file() {
+                self.total_files += 1;
+                self.total_bytes += item.metadata.len();
+                self.add_entry(item, EntryKind::File);
+            } else if item.metadata.is_dir() {
+                let children = self.list_children(&item, ignore);
+                self.add_entry(item, EntryKind::Folder);
+                stack.extend(children.into_iter().rev());
+            }
         }
-        if !meta.is_dir() {
-            continue;
-        }
-        let items = fs::read_dir(&path);
-        out.entries.push(Entry {
-            path: path.clone(),
-            name: name.clone(),
-            kind: Kind::Dir,
-            modified,
+    }
+
+    fn add_entry(&mut self, item: PendingItem, kind: EntryKind) {
+        self.entries.push(Entry {
+            source_path: item.source_path,
+            zip_path: item.zip_path,
+            kind,
+            modified: item.metadata.modified().ok(),
         });
-        let items = match items {
-            Ok(items) => items,
+    }
+
+    fn add_skipped(&mut self, path: &Path, error: io::Error) {
+        self.skipped.push(SkippedPath {
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        });
+    }
+
+    fn list_children(&mut self, folder: &PendingItem, ignore: &IgnorePatterns) -> Vec<PendingItem> {
+        let dir_entries = match fs::read_dir(&folder.source_path) {
+            Ok(dir_entries) => dir_entries,
             Err(e) => {
-                skip(out, &path, e);
-                continue;
+                self.add_skipped(&folder.source_path, e);
+                return Vec::new();
             }
         };
         let mut children = Vec::new();
-        for item in items {
-            match item.and_then(|i| Ok((i.metadata()?, i))) {
-                Ok((meta, i)) if !ignore.matches(&i.file_name()) => children.push((i, meta)),
-                Ok(_) => {}
-                Err(e) => skip(out, &path, e),
+        for dir_entry in dir_entries {
+            match dir_entry.and_then(with_metadata) {
+                Ok((child, _)) if ignore.matches(&child.file_name()) => {}
+                Ok(child) => children.push(child),
+                Err(e) => self.add_skipped(&folder.source_path, e),
             }
         }
-        // Reverse order: the stack gives the first name first.
-        children.sort_by_key(|(i, _)| std::cmp::Reverse(i.file_name()));
-        for (item, meta) in children {
-            let child = format!("{name}/{}", item.file_name().to_string_lossy());
-            pending.push((item.path(), child, meta));
-        }
+        children.sort_by_key(|(child, _)| child.file_name());
+        children
+            .into_iter()
+            .map(|(child, metadata)| PendingItem {
+                source_path: child.path(),
+                zip_path: format!(
+                    "{}/{}",
+                    folder.zip_path,
+                    child.file_name().to_string_lossy()
+                ),
+                metadata,
+            })
+            .collect()
     }
 }
 
-/// Walks `sources`. Entries that match `ignore` are skipped (folders entirely). A source folder
-/// is never ignored, even if its name matches, and a source that is a link is followed.
-pub fn scan(sources: &[PathBuf], ignore: &Ignore) -> Scan {
-    let mut out = Scan::default();
-    for (src, root) in sources.iter().zip(root_names(sources)) {
-        match fs::metadata(src) {
-            Ok(m) => walk(src, root, m, ignore, &mut out),
-            Err(e) => skip(&mut out, src, e),
-        }
-    }
-    out
+/// On Windows, `DirEntry::metadata` comes from the folder listing and does not need a separate
+/// system call for each file.
+fn with_metadata(dir_entry: DirEntry) -> io::Result<(DirEntry, Metadata)> {
+    let metadata = dir_entry.metadata()?;
+    Ok((dir_entry, metadata))
 }
 
 #[cfg(test)]
@@ -142,14 +168,18 @@ mod tests {
         fs::write(a.join("sub/f.txt"), b"hola").unwrap();
         fs::write(b.join("g.txt"), b"ab").unwrap();
 
-        let s = scan(&[a, b], &Ignore::default());
-        let names: Vec<_> = s.entries.iter().map(|e| e.name.as_str()).collect();
-        assert!(names.contains(&"Fotos"));
-        assert!(names.contains(&"Fotos/sub/f.txt"));
-        assert!(names.contains(&"Fotos (2)"));
-        assert!(names.contains(&"Fotos (2)/g.txt"));
-        assert_eq!(s.total_files, 2);
-        assert_eq!(s.total_bytes, 6);
+        let scanned = scan(&[a, b], &IgnorePatterns::default());
+        let zip_paths: Vec<_> = scanned
+            .entries
+            .iter()
+            .map(|e| e.zip_path.as_str())
+            .collect();
+        assert!(zip_paths.contains(&"Fotos"));
+        assert!(zip_paths.contains(&"Fotos/sub/f.txt"));
+        assert!(zip_paths.contains(&"Fotos (2)"));
+        assert!(zip_paths.contains(&"Fotos (2)/g.txt"));
+        assert_eq!(scanned.total_files, 2);
+        assert_eq!(scanned.total_bytes, 6);
     }
 
     #[test]
@@ -163,12 +193,19 @@ mod tests {
         fs::write(src.join("app/borrar.tmp"), b"xyz").unwrap();
 
         // The source is named `vendor`, but a source is never ignored.
-        let s = scan(&[src], &Ignore::new(&["node_modules", "vendor", "*.tmp"]));
-        let names: Vec<_> = s.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["vendor", "vendor/app", "vendor/app/main.js"]);
-        assert_eq!(s.total_files, 1);
-        assert_eq!(s.total_bytes, 2);
-        assert!(s.skipped.is_empty());
+        let scanned = scan(
+            &[src],
+            &IgnorePatterns::new(&["node_modules", "vendor", "*.tmp"]),
+        );
+        let zip_paths: Vec<_> = scanned
+            .entries
+            .iter()
+            .map(|e| e.zip_path.as_str())
+            .collect();
+        assert_eq!(zip_paths, ["vendor", "vendor/app", "vendor/app/main.js"]);
+        assert_eq!(scanned.total_files, 1);
+        assert_eq!(scanned.total_bytes, 2);
+        assert!(scanned.skipped.is_empty());
     }
 
     #[test]
@@ -181,10 +218,14 @@ mod tests {
         fs::write(src.join("b/d/e.txt"), b"").unwrap();
         fs::write(src.join("b/z.txt"), b"").unwrap();
 
-        let s = scan(&[src], &Ignore::default());
-        let names: Vec<_> = s.entries.iter().map(|e| e.name.as_str()).collect();
+        let scanned = scan(&[src], &IgnorePatterns::default());
+        let zip_paths: Vec<_> = scanned
+            .entries
+            .iter()
+            .map(|e| e.zip_path.as_str())
+            .collect();
         assert_eq!(
-            names,
+            zip_paths,
             [
                 "src",
                 "src/a.txt",
@@ -209,9 +250,13 @@ mod tests {
         std::os::unix::fs::symlink(&outside, src.join("dir-link")).unwrap();
         std::os::unix::fs::symlink(outside.join("f.txt"), src.join("file-link")).unwrap();
 
-        let s = scan(&[src], &Ignore::default());
-        let names: Vec<_> = s.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["src"]);
-        assert_eq!(s.total_files, 0);
+        let scanned = scan(&[src], &IgnorePatterns::default());
+        let zip_paths: Vec<_> = scanned
+            .entries
+            .iter()
+            .map(|e| e.zip_path.as_str())
+            .collect();
+        assert_eq!(zip_paths, ["src"]);
+        assert_eq!(scanned.total_files, 0);
     }
 }

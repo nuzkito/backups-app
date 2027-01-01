@@ -3,70 +3,76 @@ use std::path::Path;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-/// Formats a size in bytes with binary units: 1536 → "1.5 KB".
+/// 1536 → "1.5 KB".
 pub fn size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = bytes as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < UNITS.len() - 1 {
-        v /= 1024.0;
-        i += 1;
+    let mut value = bytes as f64;
+    let mut unit_index = 0;
+    while value >= 1024.0 && unit_index < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit_index += 1;
     }
-    if i == 0 {
+    if unit_index == 0 {
         format!("{bytes} B")
     } else {
-        format!("{v:.1} {}", UNITS[i])
+        format!("{value:.1} {}", UNITS[unit_index])
     }
 }
 
-/// Formats an integer with commas as the thousands separator: 12843 → "12,843".
-pub fn count(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
+/// 12843 → "12,843".
+pub fn count(number: u64) -> String {
+    let digits = number.to_string();
+    let mut formatted = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        let remaining_digits = digits.len() - index;
+        if index > 0 && remaining_digits.is_multiple_of(3) {
+            formatted.push(',');
         }
-        out.push(c);
+        formatted.push(digit);
     }
-    out
+    formatted
 }
 
-/// Count with the singular or plural noun phrase: "1 file skipped", "12 files skipped".
-pub fn plural(n: usize, one: &str, many: &str) -> String {
-    match n {
-        1 => format!("1 {one}"),
-        n => format!("{} {many}", count(n as u64)),
+/// "1 file skipped", "12 files skipped".
+pub fn plural(number: usize, singular: &str, plural: &str) -> String {
+    match number {
+        1 => format!("1 {singular}"),
+        _ => format!("{} {plural}", count(number as u64)),
     }
 }
 
-/// Formats a moment in the time zone of the system: "2026-11-21 · 18:30".
+/// "2026-11-21 · 18:30", in the time zone of the system.
 pub fn date(time: Timestamp) -> String {
     date_in(time, TimeZone::system())
 }
 
-fn date_in(time: Timestamp, tz: TimeZone) -> String {
-    time.to_zoned_datetime(tz)
+fn date_in(time: Timestamp, time_zone: TimeZone) -> String {
+    time.to_zoned_datetime(time_zone)
         .strftime("%Y-%m-%d · %H:%M")
         .to_string()
 }
 
-/// Splits a path into the folder name and its parent path. Accepts both `\` and `/` as
-/// separators on any system: `D:\Proyectos` → ("Proyectos", "D:\").
+/// Returns the folder name and its parent path: `D:\Proyectos` → ("Proyectos", "D:\"). Accepts
+/// both `\` and `/` on any system.
 pub fn split_path(path: &Path) -> (String, String) {
+    const SEPARATORS: [char; 2] = ['\\', '/'];
+
     let full = path.display().to_string();
-    let trimmed = full.trim_end_matches(['\\', '/']);
-    match trimmed.rfind(['\\', '/']) {
-        Some(i) if i + 1 < trimmed.len() => {
-            let parent = &trimmed[..=i];
-            // Strip the trailing separator, except at a drive root ("D:\").
-            let parent = match parent.trim_end_matches(['\\', '/']) {
-                p if p.is_empty() || p.ends_with(':') => parent,
-                p => p,
+    let trimmed = full.trim_end_matches(SEPARATORS);
+    match trimmed.rfind(SEPARATORS) {
+        Some(last_separator) => {
+            let (parent, name) = trimmed.split_at(last_separator + 1);
+            let parent_without_separator = parent.trim_end_matches(SEPARATORS);
+            let is_root =
+                parent_without_separator.is_empty() || parent_without_separator.ends_with(':');
+            let parent = if is_root {
+                parent
+            } else {
+                parent_without_separator
             };
-            (trimmed[i + 1..].to_owned(), parent.to_owned())
+            (name.to_owned(), parent.to_owned())
         }
-        _ => (full, String::new()),
+        None => (full, String::new()),
     }
 }
 
@@ -98,20 +104,20 @@ mod tests {
 
     #[test]
     fn dates() {
-        let t: Timestamp = "2026-11-21T18:30:59Z".parse().unwrap();
-        assert_eq!(date_in(t, TimeZone::UTC), "2026-11-21 · 18:30");
+        let time: Timestamp = "2026-11-21T18:30:59Z".parse().unwrap();
+        assert_eq!(date_in(time, TimeZone::UTC), "2026-11-21 · 18:30");
     }
 
     #[test]
     fn paths() {
-        let s = |p: &str| split_path(Path::new(p));
-        assert_eq!(s(r"D:\Proyectos"), ("Proyectos".into(), r"D:\".into()));
+        let split = |path: &str| split_path(Path::new(path));
+        assert_eq!(split(r"D:\Proyectos"), ("Proyectos".into(), r"D:\".into()));
         assert_eq!(
-            s(r"C:\Users\Ana\Documentos\"),
+            split(r"C:\Users\Ana\Documentos\"),
             ("Documentos".into(), r"C:\Users\Ana".into())
         );
-        assert_eq!(s("/home/ana"), ("ana".into(), "/home".into()));
-        assert_eq!(s("/home"), ("home".into(), "/".into()));
-        assert_eq!(s("D:"), ("D:".into(), String::new()));
+        assert_eq!(split("/home/ana"), ("ana".into(), "/home".into()));
+        assert_eq!(split("/home"), ("home".into(), "/".into()));
+        assert_eq!(split("D:"), ("D:".into(), String::new()));
     }
 }
