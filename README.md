@@ -8,12 +8,22 @@ Requires Windows 10 or later (64-bit). The application is portable: it has no in
 
 1. Download `backups-<version>-portable.zip` and extract `backups.exe`.
 2. Run `backups.exe`.
-3. Add the source folders, the exclusions (optional) and the destination folder.
+3. Write a name for the backup, and add the source folders, the exclusions (optional) and the
+   destination folder.
 4. Click **Back up now**.
 
-The application creates `backup-YYYY-MM-DD-HH-MM-SS.zip` in the destination folder. Each source
-folder is a top-level folder in the ZIP. The settings are saved in `config.toml`, next to
-`backups.exe`.
+The application creates `<name>-YYYY-MM-DD-HH-MM-SS.zip` in the destination folder (for example,
+`backup-2026-11-23-18-30-00.zip`). Each source folder is a top-level folder in the ZIP. The
+settings are saved in `config.toml`, next to `backups.exe`.
+
+### Several backups
+
+Click the **New backup** tab to add a backup with its own name, source folders, exclusions and
+destination. The tabs at the top of the window show the backups: click a tab to see and run that
+backup. Two backups cannot have the same name, so the name of each ZIP file shows which backup made
+it. A name cannot contain `< > : " / \ | ? *`.
+
+**Delete** removes the backup and its tab. The ZIP files stay in the destination folder.
 
 ### Exclusions
 

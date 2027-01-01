@@ -32,6 +32,7 @@ impl Task {
     /// Starts the backup in a new thread. Requests a repaint of `ctx` for each message.
     pub fn spawn(
         ctx: &egui::Context,
+        name: String,
         sources: Vec<PathBuf>,
         dest: PathBuf,
         ignore: Ignore,
@@ -46,6 +47,7 @@ impl Task {
                 ctx.request_repaint();
             };
             let outcome = engine::run(
+                &name,
                 &sources,
                 &dest,
                 &ignore,
@@ -141,6 +143,7 @@ mod tests {
             .unwrap();
         let mut task = Task::spawn(
             &egui::Context::default(),
+            "backup".to_owned(),
             vec![source],
             dest.clone(),
             Ignore::default(),
